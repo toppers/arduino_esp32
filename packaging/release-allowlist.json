@@ -54,6 +54,11 @@
       "boardsManager": false
     },
     {
+      "_comment": "reads a Unit CardKB2 (SKU:U215) over the external I2C bus on Grove Port A. It does not use the vendor library: M5Unit-KEYBOARD reaches I2C through M5UnitUnified and M5HAL, whose Arduino backing includes <Wire.h>, and this runtime links no TwoWire - M5Unified's own I2C_Class is what it implements. The protocol is small enough that the example carries it: a key is a bare one-byte read at 0x5F with no register (0x00 = no key, the value is ASCII with Fn/Sym already resolved), while the firmware version at 0xF1 is a register read. The unit must be in I2C mode, set on the keyboard with Fn+Sym+1 then RST; measured on a CoreS3, that survives a power cycle. Verified on hardware 2026-09-25: 0x5F answers, register 0xF1 reads 01, and 67 then 23 key presses came back as ASCII across a power cycle.",
+      "source": "examples/CardKB2/CardKB2.ino",
+      "destination": "examples/CardKB2/CardKB2.ino"
+    },
+    {
       "_comment": "a teaching sample, not a self-test: it draws a face with M5GFX primitives and reacts to touch, so a beginner has something to modify. It calls toppers_m5_begin() rather than M5.begin() because this port implements no GDMA and the adapter is what clears the panel's DMA channel. It has no sound - the m5-unified profile excludes Speaker_Class.cpp and begins with internal_spk false - and playHappySound() says so in place of a tone.",
       "source": "examples/StackChanBasic/StackChanBasic.ino",
       "destination": "examples/StackChanBasic/StackChanBasic.ino"

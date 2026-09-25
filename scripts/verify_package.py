@@ -90,8 +90,12 @@ PROFILES = {
     #  attachInterrupt test) is on every profile that links
     #  arduino_interrupt.o / arduino_gpio.o, i.e. everything but minimal:
     #  the link is what proves the GPIO API exists on each board.
+    #  CardKB2 needs a Unit CardKB2 on Port A to do anything, so what it adds
+    #  here is a link test: the external I2C path (M5.Ex_I2C start/read/stop and
+    #  readRegister) has to resolve on every board that offers this runtime.
+    #  Without the unit it prints one line a second and stops there.
     "m5": ["M5Unified", "StackChanBasic", "DualCore", "Blink", "LibraryInfo",
-           "GpioInterrupt"],
+           "GpioInterrupt", "CardKB2"],
     #  NanoC6Gpio is board-guarded: the real test on the M5NanoC6, a no-op
     #  on the Xtensa boards and the M5StampC5 (it also drives the C6's RGB
     #  LED). It is on
