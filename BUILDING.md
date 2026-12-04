@@ -47,6 +47,16 @@ python scripts/build_prebuilt_stages.py --cmake <path/to/cmake> --ninja <path/to
 `--profiles all-in-one` を渡します（既定には入っていません）。到達点・使用量・
 未解決は [`docs/all-in-one-prototype.md`](docs/all-in-one-prototype.md)。
 
+もう 1 つの試作 `stock-runtime`（M5Stack core と ESP-IDF の標準ライブラリを
+そのままリンクし、FreeRTOS だけを FMP3 の上の互換層に置き換えたもの）は
+ESP32-S3 専用で、`--chip esp32s3 --profiles stock-runtime` で作ります。
+これも既定には入っていません。リンカスクリプトを configure 時に SDK の
+`sections.ld` から生成するので（`scripts/gen_stockrt_ld.py`）、このステージだけ
+Python が要ります（`build_prebuilt_stages.py` が自分の実行に使っている
+インタプリタを渡します）。リンクには manifest schema 3 を読める
+**driver 5 以上**が要ります。設計・到達点・制限は
+[`docs/stock-runtime.md`](docs/stock-runtime.md)。
+
 Arduino のデータディレクトリは OS ごとに解決します
 （`%LOCALAPPDATA%\Arduino15` / `~/Library/Arduino15` / `~/.arduino15`）。
 別の場所にある場合は `--arduino-data` で渡してください。
@@ -258,8 +268,9 @@ Xtensa 3 ボードは`paddrMode="runtime-mmu"`（ブート時に自分で MMU �
 設定する形式）ですが、M5NanoC6 は RISC-V の `paddrMode="fixed-vma"`
 （ELF が最初から仮想アドレスへリンクされ、bootloader が flash から
 そのまま mmap する形式）です。manifest schema は 2 に上がっており
-（`DRIVER_VERSION` は現在 4。段5 で 3 から上げた経緯は下記「M5NanoC6
-イメージのビルドパス非依存化（S5-8）」）、`fmp3-link` は fixed-vma の
+（`DRIVER_VERSION` は段5 で 3 から 4 へ上げた。経緯は下記「M5NanoC6
+イメージのビルドパス非依存化（S5-8）」。その後、試作の stock-runtime 用に
+schema 3 を足して 5 へ上げた。schema 1・2 のリンクは 4 と同じ）、`fmp3-link` は fixed-vma の
 イメージを bootloader が受理する条件 C-1..C-8（`scripts/fmp3_link.py`
 の `check_fixed_vma_image`）で検査してからリンクします。
 
@@ -701,6 +712,25 @@ PY
 - **時間の単位に注意してください。** FreeRTOS API は tick、FMP3 の `dly_tsk` の
   RELTIM は**このポートではマイクロ秒**です。変換は一か所へ集約し、
   `configTICK_RATE_HZ` を暗黙に使わないでください。
+- **stock-runtime の IRAM 配置を崩さないでください。**
+  `stockrt_freertos.o` と `stockrt_fmp_glue.o` は、生成リンカスクリプトが
+  丸ごと IRAM に置いています（`gen_stockrt_ld.py` の
+  `IRAM_RUNTIME_OBJECTS`）。`spi_flash` がフラッシュキャッシュを止めたまま
+  これらを呼ぶので、外すと NVS や SPIFFS への書込み中に**黙って**落ちます。
+  ファイル名を変えたらこの表も変えてください。同じ理由で、`sections.ld` が
+  DRAM に置く rodata を持つファイルは、生成時に `sections.ld` から読み取って
+  `.flash_rodata` の総括規則から外しています。
+- **stock-runtime の割込みアロケータに線 13 を渡さないでください。** 線 13 は
+  FMP3 のプロセッサ間割込み（`XT_IPI_INTNUM`）で、cfg の ISR とは別に
+  処理されます。アロケータに渡すと、周辺の割込みとプロセッサ間割込みが
+  同じ線に乗り、どちらかが黙って失われます（`stockrt_intr.c` の
+  `stockrt_alloc_lines`）。線 17 はコンソールで、起動時に外しています。
+- **stock-runtime の禁止メンバー一覧を緩めないでください。**
+  `libfreertos.a`、`intr_alloc.c.obj`、`esp_ipc.c.obj`、`crosscore_int.c.obj`
+  はステージ側の実装と二重になります。リンクは常に
+  `--allow-multiple-definition` 付きなので**リンクは通り**、実行時に 2 つの
+  実装が並びます。リンクドライバが map を読んで止めるのはこのためです
+  （manifest の `forbiddenArchiveMembers`）。
 
 ### 配布物に入れる／入れない
 

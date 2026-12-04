@@ -1,0 +1,144 @@
+# stock-runtime（試作）: 標準のライブラリをそのまま FMP3 の上で動かす
+
+`Tools > FMP3 Runtime > Stock libraries on FMP3 (experimental)`（メニューキー
+`stockrt`、プロファイル `stock-runtime`、マクロ
+`TOPPERS_FMP3_RUNTIME_STOCK_RUNTIME`）の設計・到達点・制限。
+
+**試作です。** 配布物のステージ集合（`build_prebuilt_stages.SHIPPED_PROFILES`）
+には入っておらず、自分でステージを作ったときだけメニューに出ます。今のところ
+**M5CoreS3 だけ**に出ます。
+
+## 何が違うか
+
+他の構成は「FMP3 がカーネルなので M5Stack core のランタイムも FreeRTOS も
+像に入らない」作りで、`Serial`・`delay()`・`Wire` などは使えません
+（README の「制約」）。stock-runtime はその逆を取ります。
+
+| | 他の構成 | stock-runtime |
+| --- | --- | --- |
+| M5Stack core（`core.a`: `Serial`、`delay()`、`Wire`、`WiFi` …） | リンクしない | **標準ボードと同じものをリンク** |
+| ESP-IDF のライブラリ | 構成ごとに必要なものだけ、シム経由 | **`libfreertos.a` を除く全部**を標準の `ld_libs` どおりにリンク |
+| FreeRTOS | 無い（構成ごとのシムが一部の API を持つ） | **FMP3 の上の互換層**（`stockrt_freertos.c`）が FreeRTOS API を持つ |
+| ライブラリ（M5Unified、ESP8266Audio …） | ボード同梱の ToppersFMP3 版 | **ライブラリマネージャから入れた標準のもの** |
+| スケッチ | ToppersFMP3 のヘッダを include | 標準ボード用のスケッチがそのまま通る |
+
+置き換えているのは FreeRTOS と、FreeRTOS に直結した 3 つ（割込みアロケータ
+`intr_alloc.c`、`esp_ipc.c`、`crosscore_int.c`）だけです。
+
+## 確認済みの範囲
+
+M5CoreS3（PSRAM 付き、スタックチャンの本体なし）で 2026-12 に確認:
+
+- **Stackchan_dance_Arduino**（M5Unified・M5Stack_Avatar・ESP8266Audio・
+  YAMLDuino・StackChan-BSP などを使う実アプリ）を、このメニューで
+  （アプリが標準ボードで使う `compiler.c.elf.extra_flags` の `--wrap` 一式も
+  そのまま渡して）ビルドし、`setup()` が戻り、`loop()` が回り続け
+  （`loop()` の間隔の最大 18〜19 ms、80 秒以上）、**画面にアバターが表示される**。
+  アプリ自身の診断出力が `Serial`（USB-Serial-JTAG）に出る。内部ヒープの空きは
+  およそ 160 KB で一定、PSRAM も使える
+- 例題 [`StockRuntimeBasic`](../examples/StockRuntimeBasic)（`Serial`、コア 1 の
+  FreeRTOS タスク、キュー、M5Unified）
+
+**未確認:** Wi-Fi、SD、スタックチャン本体（サーボ）、音声出力、BLE。
+リンクが通ることは動くことの証明になりません（`BUILDING.md`）。
+
+## 作り方
+
+```bash
+python scripts/build_prebuilt_stages.py --chip esp32s3 --profiles stock-runtime
+python scripts/install_platform.py --prebuilt-stage-root build/prebuilt
+```
+
+ステージの生成には、他の構成で要るもの（CMake・Ninja）に加えて **Python** が
+要ります。リンカスクリプトを SDK の `sections.ld` から生成するためです
+（`scripts/gen_stockrt_ld.py`、CMake の configure 時に実行）。リンクドライバは
+**driver 5 以上**が要ります（manifest schema 3）。
+
+スケッチ側でリンクに `-Wl,--wrap=...` を足したいときは、標準ボードと同じく
+`compiler.c.elf.extra_flags` に書けば渡ります（stock-runtime の項目だけが
+`--elf-extra-flags` でリンクドライバへ渡します）。
+
+## 構成
+
+### ステージに入っているもの
+
+`fmp_app/stockrt/` の cfg と `ports/m5stack_xtensa/runtime/stockrt/` の 4 本。
+
+| ファイル | 役割 | コンパイル |
+| --- | --- | --- |
+| `stockrt_fmp_glue.c` | FMP3 のサービスコールを包む層（ロック、待ち、タスク生成）と `esp_ipc_*`・`esp_crosscore_*` | FMP3 のフラグ |
+| `stockrt_intr.c` | ESP-IDF の割込みアロケータ（`esp_intr_alloc` 一式）と `xt_set_interrupt_handler` | FMP3 のフラグ |
+| `stockrt_freertos.c` | FreeRTOS API（タスク、キュー、セマフォ、ミューテックス、イベントグループ、タスク通知、ringbuf 用のイベントリスト …） | **標準の Arduino / ESP-IDF のフラグ**（本物の FreeRTOS ヘッダの型で作るため） |
+| `stockrt_startup.c` | ESP-IDF の起動（`cpu_start.c`／`startup.c`）と Arduino の `main.cpp` がやることを、FMP3 の Arduino タスクから行う | 標準のフラグ |
+
+`stockrt_freertos.c` と `stockrt_fmp_glue.c` は、リンカスクリプトで **IRAM に
+置きます**。`spi_flash` がフラッシュキャッシュを止めたまま呼ぶためです。
+
+### 起動の順序
+
+FMP3 が両コアを起こし、PRC1（コア 0）の Arduino タスク（`toppers_arduino_task`）
+から次の順に進みます。
+
+1. USB-Serial-JTAG のコンソール割込み線（17）を FMP3 のシリアルドライバから
+   外す。以後は `HWCDC`（`Serial`）がこの周辺を持つ
+2. `.rtc.bss` を消し、`esp_mmu_map_init()`
+3. リンカスクリプトが残した `ESP_SYSTEM_INIT_FN` のうち CORE と SECONDARY を
+   優先度順に実行（ヒープ、esp_timer、newlib、PSRAM、フラッシュ、VFS コンソール、
+   USB-Serial-JTAG の接続監視）
+4. 10 ms 周期の esp_timer で FreeRTOS の tick hook を回し始める（FreeRTOS の
+   tick が無いので。`Serial` の `operator bool` が依存する接続監視がこれで動く）
+5. C++ のコンストラクタ
+6. `initArduino()`（PSRAM をヒープへ、NVS、`init`／`initVariant`）
+7. `setup()` を 1 回、`loop()` を繰り返し
+
+### リンク
+
+リンクドライバ（`scripts/fmp3_link.py`）は manifest schema 3 の
+`linkMode: "stock-runtime"` で次のように振る舞います（詳細はドライバの
+docstring）。
+
+- スケッチのオブジェクトと、**ライブラリのオブジェクト全部**を強制リンク
+  （標準のレシピの `{object_files}` と同じ）。ボード同梱の ToppersFMP3 ライブラリ
+  だけは従来どおり必要時だけ取り込むアーカイブに入れる
+- `core.a` と SDK の `ld_libs`（`-lfreertos` を除く）を 1 つのグループでリンク
+- リンク後に map の "Archive member included" を読み、
+  **`libfreertos.a` などの置き換え済みメンバーが 1 つでも取り込まれていたら失敗**
+  させる。リンクは常に `--allow-multiple-definition` 付きなので、取り込まれても
+  リンクは通り、実行時に 2 つのカーネルサービスが並んで壊れるため
+
+### メモリ配置
+
+標準の ESP-IDF は IROM と DROM を同じ MMU の別ページに置きます。FMP3 の
+フラッシュ XIP 起動（`boot/flash_cache_init.c`）は既定で IROM 16 エントリ
+（1 MB）ですが、stock-runtime はコードが大きいので **IROM 48 エントリ（3 MB）、
+DROM はエントリ 48（`0x3C300000`）から**にしています
+（`TOPPERS_XIP_IROM_ENTRIES=48U`、このステージの `flash_cache_init.o` だけ）。
+
+## 制限
+
+- **Arduino タスクと割込みはすべてコア 0（PRC1）です。** 標準の Arduino は
+  `loop()` をコア 1 で回します。`xTaskCreatePinnedToCore(..., 1)` で作った
+  タスクはコア 1（PRC2）で動きます
+- **割込みアロケータは 1 ソース 1 線で、同時に 6 本まで**（線 4・5・8・9・12・18）。
+  `ESP_INTR_FLAG_SHARED` を指定しても専用の線を割り当てます。線 13 は FMP3 の
+  プロセッサ間割込み、線 17 は上記のコンソールなので使いません。線 0〜3 は
+  `xt_set_interrupt_handler()` で線を自分で選ぶコード（Wi-Fi の OS アダプタ）用です
+- **FreeRTOS API は互換層です。** ミューテックスは優先度継承をせず、待ちタスクは
+  到着順に起こします。FreeRTOS の優先度は `prio >= 14 ? 2 : 16 - prio` で FMP3 の
+  優先度へ写します（FMP3 の優先度 1 は `esp_ipc` のタスク用）。動的に作れる
+  FMP3 タスクは 40 まで（`AID_TSK(40)`）
+- **起動していない ESP-IDF の部品:** `esp_ipc_isr`、タスク WDT、brownout 検出、
+  コアダンプ、eFuse／セキュリティの初期化
+- **ESP32-S3 だけです。** リンカスクリプトを S3 の SDK から生成しているためです。
+  M5StickS3・M5AtomS3 Lite は実機で動かすまでメニューに出しません
+  （`install_platform.BOARD_SKIP_ENTRIES`）
+
+## 変更するときに
+
+- `stockrt_freertos.c` と `stockrt_fmp_glue.c` を IRAM から外すと、フラッシュ
+  書込み中（NVS、SPIFFS など）に**黙って**落ちます
+- 線 13 を割込みアロケータに渡すと、FMP3 のプロセッサ間割込みと衝突します
+- 新しい ESP-IDF の版で `sections.ld` の形が変わると、`gen_stockrt_ld.py` は
+  置き換え対象の行を見つけられずに止まります（黙って違う配置にはしません）
+
+いずれも `BUILDING.md` の「変更するときに守ること」に同じ項目があります。

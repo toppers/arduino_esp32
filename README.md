@@ -245,6 +245,10 @@ M5GFX が本移植の持たない Arduino-ESP32 の SPI HAL 経路に切り替�
   **代わりに各ランタイムの API を使ってください**——`M5Unified + Dual Core` なら
   `M5.Ex_I2C` / `M5.In_I2C` が `Wire` の代わりになり、`loop()` は周期的に
   呼ばれるので `delay()` は要りません。同梱例題はすべてこの流儀で書いてあります。
+  例外は試作の `Stock libraries on FMP3 (experimental)` で、こちらは M5Stack core と
+  ESP-IDF の標準ライブラリをそのままリンクし、FreeRTOS だけを FMP3 の上の
+  互換層に置き換えます。配布物には入っておらず、自分でステージを作ったときだけ
+  M5CoreS3 に出ます（[`docs/stock-runtime.md`](docs/stock-runtime.md)）。
 - **Bluetooth Classic は接続に認証を要求しません。** SPP サーバは
   `ESP_SPP_SEC_NONE` で起動するので、電波の届く範囲の誰でも、ペアリングを
   経ずに接続してデータを送受信できます。2026-09-02 に実機で確認しました--

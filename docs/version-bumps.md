@@ -478,3 +478,20 @@ CoreS3 実機（書き込みは `arduino-cli upload`、利用者と同じ経路�
 - **CI の run 37025946769 は書き換え前のコミットで回したもの。** そのコミットと
   `c99d74e` の違いは上の 1 行（`docs/` のみ）なので、検証結果はそのまま有効。
 - リリースノートの「元ソース」を `c99d74e` に直した。
+
+---
+
+## 2026-12-04: リンクドライバ driver 4 → **5**（manifest schema 3、未公開）
+
+試作の stock-runtime（[`stock-runtime.md`](stock-runtime.md)）のために、
+`scripts/fmp3_link.py` に manifest schema 3（`linkMode: "stock-runtime"`、
+`forbiddenArchiveMembers`）と `--sdk-memory` / `--elf-extra-flags` を足した。
+
+- **schema 1・2 のステージは driver 4 と同じにリンクされる。** 既存の Xtensa
+  7 ステージを建て直し、変更前に採った基準と X-check で全一致
+  （`expected=7 match=7`。stock-runtime は基準に無い新規ステージ）。
+- platform.txt のレシピは `{build.toppers_link_extra}` を末尾に持つ。既定は空で、
+  stock-runtime の項目だけが 2 つのオプションを入れる。**既存の項目のコマンド行は
+  変わらない。**
+- **次のリリースは `--reuse-driver-from` を使えない。** `fmp3_link.py` が動いたので
+  `make_package_index.py` が拒否する（fail-closed）。凍結ドライバを作り直すこと。
