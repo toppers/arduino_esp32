@@ -28,9 +28,10 @@ the local regression scripts do.
 Manifest schemas
 ----------------
 
-The driver accepts schema 1 and schema 2 manifests. Schema 1 is what the
+The driver accepts schema 1, 2 and 3 manifests. Schema 1 is what the
 Xtensa stages carry and it is read exactly as it always was; schema 2 is
 schema 1 plus the keys below, and is what a stage writes when it needs them.
+Schema 3 is schema 2 plus a link mode (see "Schema 3" below).
 
 Schema 1 keys (unchanged): ``schema``, ``profile``, ``chip``, ``paddrMode``
 (must be ``"runtime-mmu"``), ``debugInfo``, ``xipLinkerScript``,
@@ -64,17 +65,50 @@ The command a schema 2 manifest produces is therefore
 -Wl,-T,<xipLinkerScript> -L<sdk ld> -Wl,-T,<romLinkerScripts>...
 <extraLinkerScripts> <linkUFlags> -Wl,-Map=... -o fmp_xip.elf @objects.rsp
 [libarduino.a] <linkLibGroup> <linkTailFlags>``.
+
+Schema 3
+~~~~~~~~
+
+Schema 3 is schema 2 (``paddrMode`` must be ``"runtime-mmu"``) plus:
+
+* ``linkMode`` (required): ``"stock-runtime"``. The stage carries the FMP3
+  kernel and a FreeRTOS API on top of it, and the M5Stack core's own runtime
+  (core.a, every ESP-IDF library but libfreertos) is linked as the stock
+  platform links it. What changes against schema 2:
+
+  - every object the Arduino builder compiled, for the sketch and for each
+    library, is force-linked, as the stock recipe's ``{object_files}`` does,
+    except those of the board's bundled ToppersFMP3 library, which still go
+    into libarduino.a. They are named by absolute path in objects.rsp, after
+    the staged objects, rather than copied into objs/: a sketch with a src/
+    tree, or two libraries, may carry two objects of one basename
+    (Stackchan_dance_Arduino has two Runtime.cpp);
+  - ``@ARDUINO_CORE_ARCHIVE@`` expands to ``<build path>/core/core.a`` and
+    ``@SDK_MEMORY_ROOT@`` to ``--sdk-memory`` (the SDK's
+    ``{build.memory_type}`` directory);
+  - ``--elf-extra-flags`` (the recipe's ``{compiler.c.elf.extra_flags}``) is
+    split and placed right after ``linkUFlags``. A sketch that wraps
+    functions with ``-Wl,--wrap=`` relies on it. Schema 1 and 2 ignore it.
+
+* ``forbiddenArchiveMembers`` (optional, list of ``"libX.a(member)"``
+  fnmatch patterns): archive members the link must not have taken. After the
+  link the driver reads the map's "Archive member included" section and fails
+  if any of them appears: a stock FreeRTOS object or interrupt allocator
+  linked next to the stage's own links cleanly (the link always carries
+  --allow-multiple-definition) and then fights FMP3 at run time.
 """
 
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import glob
 import hashlib
 import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -92,19 +126,31 @@ from typing import NamedTuple
 #  4: a fixed-vma stage's elf2image reads a --strip-debug copy of the ELF
 #     (image_source_elf); the image no longer carries the build path. Driver
 #     3 links a runtime-mmu (schema 1, Xtensa) stage identically.
-DRIVER_VERSION = "4"
+#  5: schema 3 (linkMode "stock-runtime", forbiddenArchiveMembers) and the
+#     --sdk-memory / --elf-extra-flags options it needs. Schema 1 and 2
+#     stages link exactly as under driver 4.
+DRIVER_VERSION = "5"
 
 #  The schema a stage written for this driver carries, and every schema this
 #  driver still reads. A schema 1 manifest links exactly as it did under
 #  driver 2; see "Manifest schemas" above for what schema 2 adds.
-MANIFEST_SCHEMA = 2
-SUPPORTED_MANIFEST_SCHEMAS = (1, 2)
+MANIFEST_SCHEMA = 3
+SUPPORTED_MANIFEST_SCHEMAS = (1, 2, 3)
 
 PADDR_RUNTIME_MMU = "runtime-mmu"
 PADDR_FIXED_VMA = "fixed-vma"
 #  Schema 1 knows runtime-mmu only; fixed-vma needs the schema 2 keys.
 PADDR_MODES = {1: (PADDR_RUNTIME_MMU,),
-               2: (PADDR_RUNTIME_MMU, PADDR_FIXED_VMA)}
+               2: (PADDR_RUNTIME_MMU, PADDR_FIXED_VMA),
+               3: (PADDR_RUNTIME_MMU,)}
+
+#  Schema 3 link modes; see "Schema 3" above.
+LINK_MODE_STOCK_RUNTIME = "stock-runtime"
+LINK_MODES = (LINK_MODE_STOCK_RUNTIME,)
+#  Library folders under {build.path}/libraries that stay on demand in
+#  stock-runtime mode: the board's bundled library, whose Wi-Fi / BT / audio
+#  objects call into stages they were not built for.
+BUNDLED_LIBRARY_PREFIX = "toppersfmp3"
 
 #  What a schema 1 manifest links with, literally, in the two places a schema
 #  2 manifest fills from linkBaseFlags and linkTailFlags. These do not move
@@ -281,7 +327,25 @@ def validate_manifest(manifest: dict) -> dict:
                 raise LinkError(
                     f"Manifest schema {schema} needs {key} as a list of "
                     f"strings (manifest={value!r})")
+    if schema >= 3:
+        if manifest.get("linkMode") not in LINK_MODES:
+            raise LinkError(
+                f"Unsupported linkMode {manifest.get('linkMode')!r} for "
+                f"manifest schema {schema} (known: {', '.join(LINK_MODES)})")
+        value = manifest.get("forbiddenArchiveMembers", [])
+        if not isinstance(value, list) or \
+                not all(isinstance(item, str) for item in value):
+            raise LinkError(
+                f"Manifest schema {schema} needs forbiddenArchiveMembers as a "
+                f"list of strings (manifest={value!r})")
     return manifest
+
+
+def link_mode(manifest: dict) -> str | None:
+    """The schema 3 link mode, or None for schema 1 and 2."""
+    if int(manifest.get("schema", 0)) >= 3:
+        return manifest["linkMode"]
+    return None
 
 
 def load_manifest(stage: Path) -> dict:
@@ -324,6 +388,9 @@ class ArduinoObjects(NamedTuple):
 
     linked: list[Path]
     archived: list[Path]
+    #  stock-runtime only: sketch and library objects force-linked in
+    #  place, by absolute path, after the staged objects.
+    in_place: list[Path] = []
 
 
 def missing_object_message(name: str, hits: list[Path],
@@ -404,9 +471,19 @@ def collect_arduino_objects(manifest: dict, build_path: Path,
             raise LinkError(missing_object_message(name, hits, library_root))
         required.append(hits[0])
 
-    archived = [path for path in sorted((build_path / "libraries").rglob("*.o"))
-                if path not in set(required)]
-    return ArduinoObjects(linked + required, archived)
+    candidates = [path for path in sorted(library_root.rglob("*.o"))
+                  if path not in set(required)]
+    if link_mode(manifest) == LINK_MODE_STOCK_RUNTIME:
+        #  The stock recipe links every sketch and library object; only the
+        #  bundled library stays on demand. Nothing is copied.
+        def bundled(path: Path) -> bool:
+            top = path.relative_to(library_root).parts[0]
+            return top.lower().startswith(BUNDLED_LIBRARY_PREFIX)
+        return ArduinoObjects(required,
+                              [path for path in candidates if bundled(path)],
+                              linked + [path for path in candidates
+                                        if not bundled(path)])
+    return ArduinoObjects(linked + required, candidates)
 
 
 def stage_objects(stage: Path, work: Path,
@@ -433,8 +510,12 @@ def stage_objects(stage: Path, work: Path,
 
     #  Ordinal order. Plain sorted() on str is exactly that.
     names = sorted(path.name for path in objs.glob("*.o"))
-    (work / "objects.rsp").write_text(
-        "".join(f"objs/{name}\n" for name in names), encoding="ascii")
+    lines = [f"objs/{name}\n" for name in names]
+    #  Quoted, with forward slashes: gcc reads a response file with its own
+    #  quoting rules, in which a backslash escapes and a space separates.
+    lines += [f'"{path.resolve().as_posix()}"\n'
+              for path in arduino_objects.in_place]
+    (work / "objects.rsp").write_text("".join(lines), encoding="utf-8")
     return names
 
 
@@ -455,7 +536,8 @@ def stage_archive(work: Path, arduino_objects: ArduinoObjects,
     return ARCHIVE_NAME
 
 
-def expander(stage: Path, sdk: dict[str, Path], chip: str):
+def expander(stage: Path, sdk: dict[str, Path], chip: str,
+             extra: dict[str, str] | None = None):
     #  The peripherals script is named for the chip, and the M5Stack core ships
     #  one tree per chip. Taking the name from the manifest rather than fixing
     #  it here is what lets a second board's stage link at all: with esp32s3
@@ -466,17 +548,30 @@ def expander(stage: Path, sdk: dict[str, Path], chip: str):
         "@SDK_LIBRARY_ROOT@": str(sdk["sdk_lib"]),
         "@SDK_PERIPHERALS_LD@": str(sdk["sdk_ld"] / f"{chip}.peripherals.ld"),
     }
+    #  Placeholders only some link modes carry (stock-runtime: the core
+    #  archive and the SDK's memory-type directory).
+    replacements.update(extra or {})
 
     def expand(value: str) -> str:
         for placeholder, actual in replacements.items():
             value = value.replace(placeholder, actual)
+        left = PLACEHOLDER.search(value)
+        if left:
+            raise LinkError(f"Nothing to expand {left.group(0)} with in "
+                            f"{value!r}; is the board recipe older than the "
+                            "stage?")
         return value
 
     return expand
 
 
+#  An '@NAME@' placeholder left after expansion.
+PLACEHOLDER = re.compile(r"@[A-Z][A-Z0-9_]*@")
+
+
 def build_link_command(manifest: dict, stage: Path, sdk: dict[str, Path],
-                       expand, archive: str | None = None) -> list[str]:
+                       expand, archive: str | None = None,
+                       extra_flags: list[str] | None = None) -> list[str]:
     command = [
         str(sdk["gcc"]),
         *link_base_flags(manifest),
@@ -489,6 +584,8 @@ def build_link_command(manifest: dict, stage: Path, sdk: dict[str, Path],
     command += [f"-Wl,-T,{expand(name)}"
                 for name in manifest.get("extraLinkerScripts", [])]
     command += [expand(flag) for flag in manifest.get("linkUFlags", [])]
+    #  stock-runtime only: the recipe's {compiler.c.elf.extra_flags}.
+    command += list(extra_flags or [])
     command += ["-Wl,-Map=fmp_xip.map", "-o", "fmp_xip.elf", "@objects.rsp"]
     #  After the objects, so a member is taken only for a symbol still
     #  undefined at this point, and before the SDK libraries it may itself
@@ -498,6 +595,65 @@ def build_link_command(manifest: dict, stage: Path, sdk: dict[str, Path],
     command += [expand(flag) for flag in manifest.get("linkLibGroup", [])]
     command += link_tail_flags(manifest)
     return command
+
+
+def split_extra_flags(value: str) -> list[str]:
+    """Split {compiler.c.elf.extra_flags} the way a shell would.
+
+    On Windows a backslash is a path separator, not an escape, so the split
+    keeps it and only strips the quotes around a word.
+    """
+    if os.name == "nt":
+        return [word[1:-1] if len(word) >= 2 and word[0] == word[-1] == '"'
+                else word
+                for word in shlex.split(value, posix=False)]
+    return shlex.split(value)
+
+
+def archive_members_included(map_text: str) -> list[str]:
+    """``libX.a(member)`` for every member the map says the link took.
+
+    Reads the "Archive member included to satisfy reference by file (symbol)"
+    section GNU ld writes first in a map: one line per member, starting in
+    column 0 with ``<archive path>(<member>)``.
+    """
+    members: list[str] = []
+    in_section = False
+    for line in map_text.splitlines():
+        if line.startswith("Archive member included"):
+            in_section = True
+            continue
+        if not in_section:
+            continue
+        if line and not line[0].isspace():
+            match = ARCHIVE_MEMBER_LINE.match(line)
+            if not match:
+                break  # the next section's heading
+            archive = match.group(1).replace("\\", "/").rsplit("/", 1)[-1]
+            members.append(f"{archive}({match.group(2)})")
+    return members
+
+
+#  "<archive path>(<member>)", optionally followed by the referencing file.
+ARCHIVE_MEMBER_LINE = re.compile(r"^(\S[^()]*\.a)\(([^()]+)\)")
+
+
+def check_forbidden_members(manifest: dict, map_text: str) -> None:
+    """Fail when the link took an archive member the stage replaces."""
+    patterns = manifest.get("forbiddenArchiveMembers", [])
+    if not patterns:
+        return
+    taken = archive_members_included(map_text)
+    bad = sorted({member for member in taken
+                  for pattern in patterns
+                  if fnmatch.fnmatchcase(member, pattern)})
+    if bad:
+        raise LinkError(
+            "The link took archive members that the stage replaces: "
+            f"{', '.join(bad)}. Something in the sketch or a library refers "
+            "to a symbol only those members define; the image would run two "
+            "copies of the kernel services side by side. See fmp_xip.map in "
+            "the work directory (--keep-work) for who referred to it.")
 
 
 #  Symbols that only the M5Stack core's own runtime defines. The FMP3 stage
@@ -1298,6 +1454,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--esptool", default="", help="esptool executable")
     parser.add_argument("--sdk-ld", default="", help="SDK ld directory")
     parser.add_argument("--sdk-lib", default="", help="SDK lib directory")
+    parser.add_argument("--sdk-memory", default="",
+                        help="SDK {build.memory_type} directory; schema 3 "
+                             "(stock-runtime) stages need it")
+    parser.add_argument("--elf-extra-flags", default="",
+                        help="{compiler.c.elf.extra_flags}; used by schema 3 "
+                             "(stock-runtime) stages only")
     #  ★The flash size is a property of the board, not of the stage.
     #  Two boards can share one chip's stages and not share a flash part: the
     #  M5CoreS3 has 16MB and the M5StickS3 8MB, and both link the esp32s3
@@ -1360,9 +1522,24 @@ def main(argv: list[str] | None = None) -> int:
     names = stage_objects(stage, work, arduino_objects)
     archive = stage_archive(work, arduino_objects, sdk["ar"])
 
-    expand = expander(stage, sdk, manifest["chip"])
-    run(build_link_command(manifest, stage, sdk, expand, archive), work,
-        "Linking")
+    extra: dict[str, str] = {}
+    extra_flags: list[str] = []
+    if link_mode(manifest) == LINK_MODE_STOCK_RUNTIME:
+        core_archive = build_path / "core" / "core.a"
+        if not core_archive.is_file():
+            raise LinkError(f"The Arduino core archive was not found: "
+                            f"{core_archive}")
+        extra["@ARDUINO_CORE_ARCHIVE@"] = str(core_archive.resolve())
+        if args.sdk_memory:
+            extra["@SDK_MEMORY_ROOT@"] = args.sdk_memory
+        extra_flags = split_extra_flags(args.elf_extra_flags)
+    expand = expander(stage, sdk, manifest["chip"], extra)
+    run(build_link_command(manifest, stage, sdk, expand, archive, extra_flags),
+        work, "Linking")
+    if manifest.get("forbiddenArchiveMembers"):
+        check_forbidden_members(
+            manifest, (work / "fmp_xip.map").read_text(encoding="utf-8",
+                                                       errors="replace"))
     image_elf = image_source_elf(manifest, sdk, work)
     run([str(sdk["esptool"]), "--chip", manifest["chip"], "elf2image",
          "--flash-mode", manifest["flashMode"],
@@ -1393,6 +1570,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  objects:  {len(names)} "
           f"(prebuilt {manifest['objectCount']} + "
           f"Arduino {len(arduino_objects.linked)})"
+          + (f", plus {len(arduino_objects.in_place)} in place"
+             if arduino_objects.in_place else "")
           + (f", plus {len(arduino_objects.archived)} on demand"
              if arduino_objects.archived else ""))
     print(f"  ELF:      {destination_elf}")

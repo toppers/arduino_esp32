@@ -458,7 +458,31 @@ class PlatformContents(unittest.TestCase):
                  board, set())})
         self.assertEqual(aio_profile, "all-in-one")
         self.assertIn(aio_menu, verify_package.PROFILES)
-        self.assertEqual(verify_package.EXPERIMENTAL_PROFILES, {aio_menu})
+
+        #  The chip-keyed experimental entries (stock-runtime): verified on
+        #  exactly the boards of their chip that do not decline them.
+        chip_entries = install_platform.EXPERIMENTAL_CHIP_ENTRIES
+        for menu, _, profile in (entry for entries in chip_entries.values()
+                                 for entry in entries):
+            self.assertEqual(
+                {board for board, profiles
+                 in verify_package.EXPERIMENTAL_BOARD_PROFILES.items()
+                 if menu in profiles},
+                {board for board, (chip, _, _, _)
+                 in install_platform.BOARDS.items()
+                 if any(menu == entry[0]
+                        for entry in chip_entries.get(chip, []))
+                 and menu not in install_platform.BOARD_SKIP_ENTRIES.get(
+                     board, set())},
+                menu)
+            self.assertIn(menu, verify_package.PROFILES)
+            for chip, profiles in STAGES.items():
+                self.assertNotIn(profile, profiles, chip)
+
+        self.assertEqual(
+            verify_package.EXPERIMENTAL_PROFILES,
+            {aio_menu} | {menu for entries in chip_entries.values()
+                          for menu, _, _ in entries})
         #  and it must NOT be in any release table
         for chip, profiles in STAGES.items():
             self.assertNotIn(aio_profile, profiles, chip)

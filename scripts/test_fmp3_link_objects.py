@@ -39,6 +39,14 @@ stage's image is made from a --strip-debug copy of the ELF (so the build
 path in .debug_str does not reach the app descriptor's app_elf_sha256), a
 runtime-mmu stage's is not, and a toolchain without objcopy stops the link
 instead of imaging the unstripped ELF. The commands are recorded, not run.
+
+The stock-runtime group pins manifest schema 3 (driver 5): which library
+objects are force-linked and which stay on demand, how they are named in
+objects.rsp (two sketch files of one basename must both link), where
+--elf-extra-flags lands, that a placeholder nothing
+expands stops the link, and that a forbidden archive member found in the
+map fails it - shown failing on a map that takes one, and passing on one
+that does not.
 """
 
 import json
@@ -50,10 +58,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fmp3_link import (core_runtime_hint, missing_object_message,APP_DESC_MAGIC, FIXED_VMA_LAYOUTS,  # noqa: E402
                        LINKED_ELF, STRIPPED_ELF, ImageLayout, LinkError,
-                       app_partition_length, build_link_command,
-                       check_fixed_vma_image, collect_arduino_objects,
+                       app_partition_length, archive_members_included,
+                       build_link_command, check_fixed_vma_image,
+                       check_forbidden_members, collect_arduino_objects,
                        expander, image_source_elf, parse_image_segments,
-                       validate_manifest)
+                       split_extra_flags, stage_objects, validate_manifest)
 
 
 PROJECT = "LibraryInfo.ino"
@@ -143,7 +152,7 @@ def manifest_cases(failures: list) -> None:
                  lambda: validate_manifest(dict(SCHEMA1, paddrMode="fixed-vma")),
                  "requires runtime PADDR resolution")
     expect_error(failures, "an unknown schema is refused",
-                 lambda: validate_manifest(dict(SCHEMA1, schema=3)),
+                 lambda: validate_manifest(dict(SCHEMA1, schema=4)),
                  "Unsupported manifest schema")
     expect_error(failures, "schema 2 with an unknown paddrMode is refused",
                  lambda: validate_manifest(dict(SCHEMA2_RISCV, paddrMode="esptool")),
@@ -194,6 +203,149 @@ def manifest_cases(failures: list) -> None:
           f"command={riscv}")
     check(failures, "schema 2 without linkTailFlags falls back to -lgcc -lc",
           link_command(without_tail)[-2:] == ["-lgcc", "-lc"])
+
+
+SCHEMA3_STOCK = dict(SCHEMA1, **{
+    "schema": 3, "profile": "stock-runtime",
+    "xipLinkerScript": "ld/esp32s3_xip_stockrt.ld",
+    "linkBaseFlags": ["-nostartfiles", "-mlongcalls"], "linkTailFlags": [],
+    "linkUFlags": ["-Wl,--wrap=log_printf"],
+    "linkLibGroup": ["-L@SDK_MEMORY_ROOT@", "-Wl,--start-group",
+                     "@ARDUINO_CORE_ARCHIVE@", "-lesp_system",
+                     "-Wl,--end-group"],
+    "requiredArduinoObjects": ["<sketch>.cpp.o"],
+    "linkMode": "stock-runtime",
+    "forbiddenArchiveMembers": ["libfreertos.a(*)",
+                                "libesp_system.a(esp_ipc.c.obj)"],
+})
+
+#  The head of a GNU ld map, both line shapes: a short archive path keeps the
+#  referencing file on the same line, a long one moves it to the next.
+MAP_HEAD = """Archive member included to satisfy reference by file (symbol)
+
+C:/sdk/lib/libesp_system.a(esp_system.c.obj)
+                              objs/stockrt_startup.o (esp_restart)
+/a/long/path/to/the/sdk/lib/libheap.a(heap_caps.c.obj) objs/x.o (heap_caps_malloc)
+"""
+MAP_TAIL = """
+Discarded input sections
+
+ .text          0x00000000        0x0 objs/alarm.o
+"""
+
+
+def stock_runtime_cases(failures: list) -> None:
+    validate_manifest(dict(SCHEMA3_STOCK))
+    expect_error(failures, "schema 3 with an unknown linkMode is refused",
+                 lambda: validate_manifest(dict(SCHEMA3_STOCK,
+                                                linkMode="stock")),
+                 "Unsupported linkMode")
+    expect_error(failures, "schema 3 is runtime-mmu only",
+                 lambda: validate_manifest(dict(SCHEMA3_STOCK,
+                                                paddrMode="fixed-vma")),
+                 "Unsupported paddrMode")
+    expect_error(failures, "schema 3 with a string forbiddenArchiveMembers",
+                 lambda: validate_manifest(dict(
+                     SCHEMA3_STOCK, forbiddenArchiveMembers="libfreertos.a(*)")),
+                 "forbiddenArchiveMembers")
+
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        build_path = root / "build"
+        build_tree(build_path, SKETCH_OBJECTS + LIBRARY_OBJECTS + [
+            "libraries/OtherLib/src/Widget.cpp.o",
+            "sketch/src/a/Runtime.cpp.o", "sketch/src/b/Runtime.cpp.o"])
+        objects = collect_arduino_objects(SCHEMA3_STOCK, build_path, PROJECT)
+        libraries = [path.relative_to(build_path).as_posix()
+                     for path in objects.in_place]
+        check(failures, "stock: a third-party library object is force-linked",
+              "libraries/SomeThirdPartyLib/src/Widget.cpp.o" in libraries,
+              f"libraries={libraries}")
+        check(failures, "stock: two libraries' same-named objects both link",
+              "libraries/OtherLib/src/Widget.cpp.o" in libraries,
+              f"libraries={libraries}")
+        check(failures, "stock: the bundled library stays on demand",
+              names(objects.archived) == {"ArduinoSketchBridge.cpp.o",
+                                          "ToppersFMP3_M5CoreS3.cpp.o",
+                                          "ToppersFMP3_WiFi.cpp.o"},
+              f"archived={sorted(names(objects.archived))}")
+        check(failures, "stock: nothing is copied into objs/",
+              objects.linked == [], f"linked={objects.linked}")
+        check(failures, "stock: the sketch is linked in place, first",
+              [item.split("/")[0] for item in libraries]
+              == ["sketch"] * 4 + ["libraries"] * 2,
+              f"in_place={libraries}")
+        check(failures, "stock: two sketch files of one basename both link",
+              {"sketch/src/a/Runtime.cpp.o",
+               "sketch/src/b/Runtime.cpp.o"} <= set(libraries),
+              f"in_place={libraries}")
+
+        stage = root / "stage"
+        build_tree(stage, ["objs/alarm.o"])
+        stage_objects(stage, root / "work", objects)
+        rsp = (root / "work" / "objects.rsp").read_text(encoding="utf-8")
+        lines = rsp.splitlines()
+        check(failures, "stock: staged objects come first",
+              lines[:1] == ["objs/alarm.o"], rsp)
+        check(failures, "stock: the rest follow, quoted, '/' only",
+              len(lines) == 1 + len(libraries) and all(
+                  line.startswith('"') and line.endswith('.o"')
+                  and "\\" not in line for line in lines[1:]), rsp)
+
+        #  Schema 2 never fills ``libraries``: its objects.rsp is unchanged.
+        plain = collect_arduino_objects(dict(MANIFEST), build_path, PROJECT)
+        check(failures, "schema 1/2: nothing is linked in place",
+              plain.in_place == [], f"in_place={plain.in_place}")
+
+    stage = Path("stage")
+    expand = expander(stage, FAKE_SDK, "esp32s3",
+                      {"@ARDUINO_CORE_ARCHIVE@": "build/core/core.a",
+                       "@SDK_MEMORY_ROOT@": "sdk/qio_qspi"})
+    command = build_link_command(SCHEMA3_STOCK, stage, FAKE_SDK, expand,
+                                 "libarduino.a",
+                                 ["-Wl,--wrap=xQueueSemaphoreTake"])
+    check(failures, "stock: schema 3 head flags",
+          command[1:3] == ["-nostartfiles", "-mlongcalls"], f"{command}")
+    at = command.index("-Wl,--wrap=log_printf")
+    check(failures, "stock: extra flags follow linkUFlags, before the map",
+          command[at + 1:at + 3] == ["-Wl,--wrap=xQueueSemaphoreTake",
+                                     "-Wl,-Map=fmp_xip.map"], f"{command}")
+    check(failures, "stock: the core archive sits in the library group",
+          "build/core/core.a" in command and "-Lsdk/qio_qspi" in command,
+          f"{command}")
+    check(failures, "stock: no tail flags",
+          command[-1] == "-Wl,--end-group", f"{command}")
+
+    #  A recipe that does not pass --sdk-memory leaves @SDK_MEMORY_ROOT@
+    #  behind; that has to stop here, not reach the linker as a path.
+    bare = expander(stage, FAKE_SDK, "esp32s3",
+                    {"@ARDUINO_CORE_ARCHIVE@": "core.a"})
+    expect_error(failures, "stock: an unexpanded placeholder is refused",
+                 lambda: build_link_command(SCHEMA3_STOCK, stage, FAKE_SDK,
+                                            bare),
+                 "@SDK_MEMORY_ROOT@")
+
+    taken = archive_members_included(MAP_HEAD + MAP_TAIL)
+    check(failures, "map: both line shapes are read, nothing past the section",
+          taken == ["libesp_system.a(esp_system.c.obj)",
+                    "libheap.a(heap_caps.c.obj)"], f"taken={taken}")
+    try:
+        check_forbidden_members(SCHEMA3_STOCK, MAP_HEAD + MAP_TAIL)
+    except LinkError as error:
+        failures.append(f"map without a forbidden member was refused: {error}")
+    bad = MAP_HEAD + ("C:/sdk/lib/libfreertos.a(tasks.c.obj)\n"
+                      "                              x.o (xTaskCreate)\n"
+                      ) + MAP_TAIL
+    expect_error(failures, "map: a libfreertos member fails the link",
+                 lambda: check_forbidden_members(SCHEMA3_STOCK, bad),
+                 "libfreertos.a(tasks.c.obj)")
+
+    check(failures, "extra flags: split on blanks, quotes stripped",
+          split_extra_flags('-Wl,--wrap=a  "-DX=1"') == ["-Wl,--wrap=a",
+                                                         "-DX=1"],
+          "split_extra_flags gave something else")
+    check(failures, "extra flags: empty gives nothing",
+          split_extra_flags("") == [])
 
 
 #
@@ -774,6 +926,7 @@ def main() -> int:
             failures.append("a missing sketch object should raise LinkError")
 
     manifest_cases(failures)
+    stock_runtime_cases(failures)
     image_cases(failures)
     p4_cases(failures)
     partition_cases(failures)

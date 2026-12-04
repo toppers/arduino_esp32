@@ -120,13 +120,19 @@ PROFILES = {
     #  is the composition itself (M5GFX and the Wi-Fi stack in one sketch);
     #  the other two are the same link checks every profile carries.
     "aio": ["M5UnifiedWiFi", "Blink", "LibraryInfo"],
+    #  EXPERIMENTAL, like aio: run only when --profiles names it, against a
+    #  platform installed from a stock-runtime stage. StockRuntimeBasic is
+    #  the stock-library sketch itself (Serial, a FreeRTOS task on core 1, a
+    #  queue, M5Unified). None of the other examples apply: they include
+    #  ToppersFMP3 headers whose objects call into the FMP3 runtimes.
+    "stockrt": ["StockRuntimeBasic"],
 }
 
 #  Profiles that exist but are not shipped. They are left out of the default
 #  --profiles, so the numbers a release quotes do not move when one is added,
 #  and the drift test holds them against their own table rather than against
 #  the release allowlist (which, correctly, does not list them).
-EXPERIMENTAL_PROFILES = {"aio"}
+EXPERIMENTAL_PROFILES = {"aio", "stockrt"}
 
 #  board -> the menu options that board offers. Every board the platform
 #  offers is a row here, and verifying one says nothing about another: the
@@ -182,8 +188,11 @@ BOARD_PROFILES = {
 #  aio CONTAINS m5-unified, so its boards are the boards that offer m5: the
 #  two ESP32-S3 boards with a display and the M5Core. install_platform's
 #  BOARD_SKIP_ENTRIES subtracts the display-less boards from both at once.
+#
+#  stockrt is offered on the ESP32-S3 boards that have not declined it in
+#  BOARD_SKIP_ENTRIES, which today is the CoreS3 alone.
 EXPERIMENTAL_BOARD_PROFILES = {
-    "m5cores3_fmp3": {"aio"},
+    "m5cores3_fmp3": {"aio", "stockrt"},
     "m5sticks3_fmp3": {"aio"},
     "m5core_fmp3": {"aio"},
 }
