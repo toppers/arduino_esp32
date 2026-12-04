@@ -78,10 +78,17 @@ endif()
 #    D-4d で初期化を一本化して初めて実物が入り、実機で 18 AP を検出することを
 #    確認したうえで畳んだ。
 #
-if(NOT FMP3_RUNTIME_PROFILE MATCHES "^(minimal|m5-unified|wifi-connect|all-in-one|bt-classic)$")
+if(NOT FMP3_RUNTIME_PROFILE MATCHES "^(minimal|m5-unified|wifi-connect|all-in-one|bt-classic|stock-runtime)$")
     message(FATAL_ERROR
-        "FMP3_RUNTIME_PROFILE must be minimal, m5-unified, wifi-connect, or all-in-one")
+        "FMP3_RUNTIME_PROFILE must be minimal, m5-unified, wifi-connect, all-in-one, bt-classic or stock-runtime")
 endif()
+#
+#  stock-runtime（実験的）: M5Stack core と ESP-IDF の既製ライブラリを
+#  そのまま FMP3 の上でリンクし、FreeRTOS だけを置き換える構成
+#  （stockrt/、docs/stock-runtime.md）。ESP32-S3 専用で、ステージには
+#  カーネル・互換層・生成したリンカスクリプトだけが入り、core.a と IDF の
+#  アーカイブはスケッチのリンク時に fmp3_link.py が引く。
+#
 
 #
 #  チップ選択。既定は esp32s3 で、-DA1_CHIP を渡さない従来の呼び出しは
@@ -145,6 +152,10 @@ elseif(A1_CHIP STREQUAL "esp32")
 else()
     message(FATAL_ERROR "A1_CHIP must be esp32s3 or esp32 (got '${A1_CHIP}')")
 endif()
+if(FMP3_RUNTIME_PROFILE STREQUAL "stock-runtime" AND NOT A1_CHIP STREQUAL "esp32s3")
+    message(FATAL_ERROR
+        "the stock-runtime profile is esp32s3 only (got A1_CHIP=${A1_CHIP})")
+endif()
 
 foreach(required_path
         "${FMP3_CORE_ROOT}/CMakeLists.txt"
@@ -161,7 +172,7 @@ set(FMP3_COMPILE_DEFS
     TOPPERS_BOOT_SEAM
     ${A1_CHIP_DEFS})
 set(FMP3_INCLUDE_DIRS "${FMP3_APPLICATION_DIR}")
-if(FMP3_RUNTIME_PROFILE MATCHES "^(m5-unified|wifi-connect|all-in-one|bt-classic)$")
+if(FMP3_RUNTIME_PROFILE MATCHES "^(m5-unified|wifi-connect|all-in-one|bt-classic|stock-runtime)$")
     foreach(required
             ARDUINO_SDK_INCLUDE_ROOT
             ARDUINO_SDK_LIBRARY_ROOT)
@@ -276,6 +287,48 @@ set(FMP3_TARGET "${A1_CHIP_TARGET_NAME}")
 set(FMP3_TARGET_DIR "${RUNTIME_ROOT}/target/${A1_CHIP_TARGET_NAME}")
 set(FMP3_CHIP_DIR "${RUNTIME_ROOT}/arch/xtensa_gcc/${A1_CHIP_ARCH_NAME}")
 set(A1_XIP_LD "${FMP3_TARGET_DIR}/${A1_XIP_LD_NAME}")
+#
+#  stock-runtime のリンカスクリプトは esp32s3_xip_m5.ld から生成する。
+#  IDF のどのコードと定数をキャッシュ停止中も届く場所（IRAM/DRAM）へ置くかは
+#  SDK の sections.ld（ldgen の出力）が正本なので、手で写さず configure 時に
+#  そこから引く（scripts/gen_stockrt_ld.py）。メモリ種別は CoreS3 の qio_qspi。
+#
+if(FMP3_RUNTIME_PROFILE STREQUAL "stock-runtime")
+    set(STOCKRT_SDK_MEMORY_ROOT "${ARDUINO_SDK_ROOT}/qio_qspi")
+    set(STOCKRT_LD_GENERATOR "${FMP3_REPO_ROOT}/scripts/gen_stockrt_ld.py")
+    set(STOCKRT_LD_INPUTS
+        "${FMP3_TARGET_DIR}/${A1_XIP_LD_NAME}"
+        "${STOCKRT_SDK_MEMORY_ROOT}/sections.ld"
+        "${STOCKRT_LD_GENERATOR}")
+    foreach(required_path ${STOCKRT_LD_INPUTS}
+            "${ARDUINO_SDK_ROOT}/flags/ld_libs")
+        if(NOT EXISTS "${required_path}")
+            message(FATAL_ERROR "stock-runtime input was not found: ${required_path}")
+        endif()
+    endforeach()
+    if(NOT A1_PYTHON_EXECUTABLE)
+        find_program(A1_PYTHON_EXECUTABLE NAMES python3 python)
+    endif()
+    if(NOT A1_PYTHON_EXECUTABLE)
+        message(FATAL_ERROR
+            "stock-runtime needs Python to generate its linker script "
+            "(-DA1_PYTHON_EXECUTABLE=<path>)")
+    endif()
+    set(A1_XIP_LD "${CMAKE_BINARY_DIR}/ld/esp32s3_xip_stockrt.ld")
+    execute_process(
+        COMMAND "${A1_PYTHON_EXECUTABLE}" "${STOCKRT_LD_GENERATOR}"
+            --source-ld "${FMP3_TARGET_DIR}/${A1_XIP_LD_NAME}"
+            --sections-ld "${STOCKRT_SDK_MEMORY_ROOT}/sections.ld"
+            --output "${A1_XIP_LD}"
+        RESULT_VARIABLE _stockrt_ld_rc
+        ERROR_VARIABLE _stockrt_ld_err)
+    if(NOT _stockrt_ld_rc EQUAL 0)
+        message(FATAL_ERROR
+            "stock-runtime linker script generation failed: ${_stockrt_ld_err}")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        ${STOCKRT_LD_INPUTS})
+endif()
 set(FMP3_LIBRARY_ONLY ON)
 #
 #  m5-unified は SMP（PRC1/PRC2）で建てる。旧 dual-core profile を吸収した
@@ -283,7 +336,8 @@ set(FMP3_LIBRARY_ONLY ON)
 #  ★M5Unified が SMP カーネル上で動くことは実機で確認済み
 #    （60 秒 self-test PASS）。
 #
-if(FMP3_RUNTIME_PROFILE MATCHES "^(m5-unified|all-in-one)$")
+#  stock-runtime も SMP で建てる（esp_ipc がコアごとのタスクを要る）。
+if(FMP3_RUNTIME_PROFILE MATCHES "^(m5-unified|all-in-one|stock-runtime)$")
     set(FMP3_PRC_NUM 2)
 else()
     set(FMP3_PRC_NUM 1)
@@ -344,6 +398,14 @@ endif()
 if(FMP3_RUNTIME_PROFILE STREQUAL "minimal")
     target_sources(seam_objects PRIVATE
         "${RUNTIME_ROOT}/arduino/arduino_kernel_api.c")
+endif()
+#  stock-runtime の FMP3 側（FMP3 のヘッダと kernel_cfg.h で建てる半分）。
+#  IDF のヘッダで建てる半分は下の stockrt_idf_objects。
+if(FMP3_RUNTIME_PROFILE STREQUAL "stock-runtime")
+    target_sources(seam_objects PRIVATE
+        "${RUNTIME_ROOT}/stockrt/stockrt_fmp_glue.c"
+        "${RUNTIME_ROOT}/stockrt/stockrt_intr.c")
+    target_include_directories(seam_objects PRIVATE "${RUNTIME_ROOT}/stockrt")
 endif()
 if(FMP3_RUNTIME_PROFILE MATCHES "^(m5-unified|all-in-one)$")
     target_sources(seam_objects PRIVATE
@@ -973,10 +1035,39 @@ if(FMP3_RUNTIME_PROFILE STREQUAL "bt-classic")
     add_dependencies(bt_objects generate_cfg_gen_files)
 endif()
 
+#
+#  stock-runtime の IDF 側：FreeRTOS API と起動処理。M5Stack core の
+#  スケッチビルドと同じフラグ（SDK の flags/ 一式と、メモリ種別の sdkconfig）で、
+#  本物の FreeRTOS ヘッダに対して建てる。FMP3 のヘッダは読まない
+#  （FMP3 の機能は stockrt_fmp_glue.h の素の C 型越しに使う）。
+#  SDK の場所は配布物へ残さない（-ffile-prefix-map）。
+#
+if(FMP3_RUNTIME_PROFILE STREQUAL "stock-runtime")
+    add_library(stockrt_idf_objects OBJECT
+        "${RUNTIME_ROOT}/stockrt/stockrt_freertos.c"
+        "${RUNTIME_ROOT}/stockrt/stockrt_startup.c")
+    target_include_directories(stockrt_idf_objects PRIVATE
+        "${RUNTIME_ROOT}/stockrt")
+    target_compile_options(stockrt_idf_objects PRIVATE
+        "-ffile-prefix-map=${ARDUINO_SDK_ROOT}=esp32s3-libs"
+        "@${ARDUINO_SDK_ROOT}/flags/c_flags"
+        "@${ARDUINO_SDK_ROOT}/flags/defines"
+        "-iprefix${ARDUINO_SDK_INCLUDE_ROOT}/"
+        "@${ARDUINO_SDK_ROOT}/flags/includes"
+        "-I${STOCKRT_SDK_MEMORY_ROOT}/include"
+        -Os
+        -Wall
+        -Werror=implicit-function-declaration
+        -Werror=return-type)
+endif()
+
 set(CONSUMER_OBJECTS
     "$<TARGET_OBJECTS:seam_objects>;"
     "$<TARGET_OBJECTS:seam_start>;"
     "$<TARGET_OBJECTS:seam_cxx>")
+if(FMP3_RUNTIME_PROFILE STREQUAL "stock-runtime")
+    list(APPEND CONSUMER_OBJECTS "$<TARGET_OBJECTS:stockrt_idf_objects>")
+endif()
 if(FMP3_RUNTIME_PROFILE MATCHES "^(m5-unified|all-in-one)$")
     list(APPEND CONSUMER_OBJECTS "$<TARGET_OBJECTS:m5_runtime_objects>")
 endif()
@@ -1173,6 +1264,57 @@ if(FMP3_RUNTIME_PROFILE MATCHES "^(m5-unified|all-in-one)$")
         m5_runtime_objects "$<TARGET_OBJECTS:m5_runtime_objects>"
         "${M5_SOC_ARCHIVE}" "${M5_PERIPHERALS_LD}")
 endif()
+#
+#  stock-runtime のリンク：M5Stack core の recipe.c.combine.pattern と同じく
+#  core.a と SDK の flags/ld_libs 一式を 1 つのグループでリンクする。違いは
+#    - libfreertos を外す（stockrt_freertos.c が置き換える）
+#    - ld_flags の -u のうち、IDF の起動（start_app / app_main）、coredump、
+#      efuse/security の初期化を引くものを外す（stockrt_startup.c が起動を持つ）
+#  core.a の場所はスケッチのビルドで決まるので、manifest には
+#  @ARDUINO_CORE_ARCHIVE@ と書き、fmp3_link.py が展開する（ここでは '@' を
+#  含まない仮の名前で持つ。'@@' 区切りと隣り合うと分割を誤るため）。
+#
+if(FMP3_RUNTIME_PROFILE STREQUAL "stock-runtime")
+    file(READ "${ARDUINO_SDK_ROOT}/flags/ld_libs" _stockrt_ld_libs)
+    string(STRIP "${_stockrt_ld_libs}" _stockrt_ld_libs)
+    separate_arguments(_stockrt_ld_libs UNIX_COMMAND "${_stockrt_ld_libs}")
+    list(REMOVE_ITEM _stockrt_ld_libs "-lfreertos")
+    set(_stockrt_group
+        "-L${ARDUINO_SDK_LIBRARY_ROOT}"
+        "-L${STOCKRT_SDK_MEMORY_ROOT}"
+        "-Wl,--start-group"
+        "STOCKRT_ARDUINO_CORE_ARCHIVE"
+        ${_stockrt_ld_libs}
+        "-Wl,--end-group")
+    string(JOIN "@@" XIP_LINK_LIBGROUP ${_stockrt_group})
+    set(_stockrt_undefined
+        _Z5setupv _Z4loopv toppers_arduino_task heap_caps_init
+        esp_libc_include_heap_impl esp_libc_include_reent_syscalls_impl
+        esp_libc_include_syscalls_impl esp_libc_include_pthread_impl
+        esp_libc_include_assert_impl esp_libc_include_getentropy_impl
+        esp_libc_include_init_funcs esp_libc_init_funcs
+        pthread_include_pthread_impl pthread_include_pthread_cond_var_impl
+        pthread_include_pthread_local_storage_impl
+        pthread_include_pthread_rwlock_impl pthread_include_pthread_semaphore_impl
+        __cxa_guard_dummy __cxx_init_dummy __assert_func
+        esp_timer_init_include_func uart_vfs_include_dev_init
+        usb_serial_jtag_vfs_include_dev_init esp_vfs_include_console_register
+        esp_system_include_startup_funcs
+        usb_serial_jtag_connection_monitor_include
+        vfs_include_syscalls_impl esp_vfs_include_nullfs_register)
+    set(_stockrt_uflags
+        "-Wl,--no-warn-rwx-segments"
+        "-Wl,--wrap=log_printf"
+        "-Wl,--wrap=longjmp")
+    foreach(_sym IN LISTS _stockrt_undefined)
+        list(APPEND _stockrt_uflags "-Wl,--undefined=${_sym}")
+    endforeach()
+    string(JOIN "@@" XIP_LINK_UFLAGS ${_stockrt_uflags})
+    set(STOCKRT_PERIPHERALS_LD
+        "${ARDUINO_SDK_LD_ROOT}/${A1_CHIP_ARCH_NAME}.peripherals.ld")
+    set(XIP_EXTRA_TSCRIPTS
+        "${STOCKRT_PERIPHERALS_LD}@@${ARDUINO_SDK_LD_ROOT}/${A1_CHIP_ARCH_NAME}.rom.wdt.ld")
+endif()
 if(FMP3_RUNTIME_PROFILE MATCHES "^(wifi-connect|all-in-one)$")
     #  net_objects は CONSUMER_OBJECTS には入っていたが依存に無く、
     #  lwip互換層を変更してもリンクがやり直されなかった（2026-08-22）。
@@ -1224,8 +1366,13 @@ add_custom_command(
     COMMENT "Linking ${FMP3_RUNTIME_PROFILE} Arduino/TOPPERS FMP3 XIP image"
     VERBATIM)
 
-add_custom_target(fmp3_arduino_image ALL
-    DEPENDS "${XIP_BINARY}" "${XIP_ELF}")
+#  stock-runtime の最終リンクには core.a と IDF のアーカイブが要り、それは
+#  スケッチのビルドにしか無い。開発ツリーでの直接リンクは提供しない
+#  （ステージだけを作る。リンクは fmp3_link.py）。
+if(NOT FMP3_RUNTIME_PROFILE STREQUAL "stock-runtime")
+    add_custom_target(fmp3_arduino_image ALL
+        DEPENDS "${XIP_BINARY}" "${XIP_ELF}")
+endif()
 
 #
 #  スケッチに依存しない成果物のステージング。
@@ -1248,6 +1395,10 @@ if(FMP3_RUNTIME_PROFILE STREQUAL "bt-classic")
     set(PREBUILT_ARDUINO_OBJECTS
         "${PREBUILT_ARDUINO_OBJECTS}@@ToppersFMP3_BT.cpp.o")
 endif()
+#  stock-runtime はブリッジを使わない（setup/loop は stockrt_startup.c が呼ぶ）。
+if(FMP3_RUNTIME_PROFILE STREQUAL "stock-runtime")
+    set(PREBUILT_ARDUINO_OBJECTS "<sketch>.cpp.o")
+endif()
 
 set(PREBUILT_STAGE_DEPENDS fmp3 seam_objects seam_start seam_cxx)
 if(FMP3_RUNTIME_PROFILE MATCHES "^(m5-unified|all-in-one)$")
@@ -1255,6 +1406,9 @@ if(FMP3_RUNTIME_PROFILE MATCHES "^(m5-unified|all-in-one)$")
 endif()
 if(FMP3_RUNTIME_PROFILE MATCHES "^(wifi-connect|all-in-one)$")
     list(APPEND PREBUILT_STAGE_DEPENDS net_objects)
+endif()
+if(FMP3_RUNTIME_PROFILE STREQUAL "stock-runtime")
+    list(APPEND PREBUILT_STAGE_DEPENDS stockrt_idf_objects)
 endif()
 
 #  消費側オブジェクトのみ（ARDUINO_OBJECTS は含めない）
@@ -1270,6 +1424,9 @@ if(FMP3_RUNTIME_PROFILE MATCHES "^(wifi-connect|all-in-one)$")
 endif()
 if(FMP3_RUNTIME_PROFILE STREQUAL "bt-classic")
     list(APPEND PREBUILT_CONSUMER_OBJECTS "$<TARGET_OBJECTS:bt_objects>")
+endif()
+if(FMP3_RUNTIME_PROFILE STREQUAL "stock-runtime")
+    list(APPEND PREBUILT_CONSUMER_OBJECTS "$<TARGET_OBJECTS:stockrt_idf_objects>")
 endif()
 
 #  消費側オブジェクトはコマンドラインではなくファイルで渡す。
@@ -1287,6 +1444,27 @@ file(GENERATE OUTPUT "${PREBUILT_CONSUMER_OBJS_FILE}"
 set(PREBUILT_PERIPHERALS_LD "")
 if(FMP3_RUNTIME_PROFILE MATCHES "^(m5-unified|all-in-one)$")
     set(PREBUILT_PERIPHERALS_LD "${M5_PERIPHERALS_LD}")
+endif()
+
+#  stock-runtime だけが使う manifest の項目（schema 3。fmp3_link.py の
+#  "Manifest schemas"）。他の profile では空のまま渡し、schema 1 の
+#  manifest は従来どおりバイト単位で同じに書かれる。
+set(PREBUILT_LINK_MODE "")
+set(PREBUILT_LINK_BASE_FLAGS "")
+set(PREBUILT_FORBIDDEN_MEMBERS "")
+set(PREBUILT_FLASHCACHE_DEFS "")
+set(PREBUILT_SDK_MEMORY_ROOT "")
+if(FMP3_RUNTIME_PROFILE STREQUAL "stock-runtime")
+    set(PREBUILT_LINK_MODE "stock-runtime")
+    set(PREBUILT_LINK_BASE_FLAGS "-nostartfiles@@-mlongcalls")
+    #  These must never be linked: the runtime replaces them, and with
+    #  --allow-multiple-definition a pulled-in original would silently win or
+    #  lose by link order instead of failing.
+    set(PREBUILT_FORBIDDEN_MEMBERS
+        "libfreertos.a(*)@@libesp_hw_support.a(intr_alloc.c.obj)@@libesp_system.a(esp_ipc.c.obj)@@libesp_system.a(crosscore_int.c.obj)")
+    set(PREBUILT_FLASHCACHE_DEFS "-DTOPPERS_XIP_IROM_ENTRIES=48U")
+    set(PREBUILT_PERIPHERALS_LD "${STOCKRT_PERIPHERALS_LD}")
+    set(PREBUILT_SDK_MEMORY_ROOT "${STOCKRT_SDK_MEMORY_ROOT}")
 endif()
 
 #  wifi-connect が -L で参照するリポジトリ内のWPA2アーカイブ。ステージへ同梱し、
@@ -1319,6 +1497,11 @@ add_custom_command(
         "-DEXTRA_TSCRIPTS=${XIP_EXTRA_TSCRIPTS}"
         "-DXIP_PADDR_RUNTIME=${A1_XIP_PADDR_RUNTIME}"
         "-DARDUINO_OBJECT_NAMES=${PREBUILT_ARDUINO_OBJECTS}"
+        "-DLINK_MODE=${PREBUILT_LINK_MODE}"
+        "-DLINK_BASE_FLAGS=${PREBUILT_LINK_BASE_FLAGS}"
+        "-DFORBIDDEN_MEMBERS=${PREBUILT_FORBIDDEN_MEMBERS}"
+        "-DFLASHCACHE_DEFS=${PREBUILT_FLASHCACHE_DEFS}"
+        "-DSDK_MEMORY_ROOT=${PREBUILT_SDK_MEMORY_ROOT}"
         -P "${RUNTIME_ROOT}/cmake/prebuilt_stage.cmake"
     DEPENDS
         #  ターゲット名は順序依存にしかならないので、オブジェクトも列挙する

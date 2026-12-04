@@ -45,7 +45,13 @@ SHIPPED_PROFILES = ["minimal", "m5-unified", "wifi-connect"]
 #  other chip rather than producing a stage no board can select.
 CHIP_ONLY_PROFILES = {"bt-classic": "esp32"}
 
-ALL_PROFILES = SHIPPED_PROFILES + ["all-in-one", "bt-classic"]
+#  'stock-runtime' is EXPERIMENTAL too, and ESP32-S3 only: the stock M5Stack
+#  core and ESP-IDF archives on FMP3 with FreeRTOS reimplemented
+#  (ports/m5stack_xtensa/runtime/stockrt, docs/stock-runtime.md). Not in the
+#  default set and not shipped. Unlike bt-classic it is not in
+#  CHIP_ONLY_PROFILES - that table means "shipped for this chip only" to the
+#  release tables - so the chip restriction is the CHIPS rows' profiles below.
+ALL_PROFILES = SHIPPED_PROFILES + ["all-in-one", "bt-classic", "stock-runtime"]
 
 #  profile -> (application name, application directory, is it outside ports/)
 APPLICATIONS = {
@@ -54,6 +60,7 @@ APPLICATIONS = {
     "wifi-connect": ("phase9_wifi_connect_app", "wifi_connect", False),
     "all-in-one": ("allinone_app", "allinone", True),
     "bt-classic": ("bt_classic_app", "bt_classic", False),
+    "stock-runtime": ("stockrt_app", "stockrt", True),
 }
 #  (chip, profile) -> the same triple, for a chip whose port keeps a
 #  chip-specific application directory for a profile. The esp32c5 wifi-connect
@@ -77,7 +84,11 @@ CHIP_APPLICATIONS = {
 #  Boards Manager package are built WITHOUT it.
 SELF_TEST_APPLICATIONS = {"m5-unified": "phase5_m5_selftest"}
 
-NEEDS_SDK_HEADERS = {"m5-unified", "wifi-connect", "all-in-one", "bt-classic"}
+NEEDS_SDK_HEADERS = {"m5-unified", "wifi-connect", "all-in-one", "bt-classic",
+                     "stock-runtime"}
+#  Profiles whose configure step runs Python (stock-runtime generates its
+#  linker script with scripts/gen_stockrt_ld.py); they get this interpreter.
+NEEDS_PYTHON = {"stock-runtime"}
 NEEDS_M5_SOURCES = {"m5-unified", "all-in-one"}
 
 
@@ -118,11 +129,12 @@ CHIPS = {
                     toolchain="toolchain-xtensa-esp32s3.cmake",
                     sdk_headers_always=False,
                     profiles=frozenset(ALL_PROFILES)),
+    #  Every profile but stock-runtime, which is ESP32-S3 only.
     "esp32": Chip(tool="esp-x32", gcc="xtensa-esp32-elf-gcc",
                   port="m5stack_xtensa",
                   toolchain="toolchain-xtensa-esp32.cmake",
                   sdk_headers_always=False,
-                  profiles=frozenset(ALL_PROFILES)),
+                  profiles=frozenset(ALL_PROFILES) - {"stock-runtime"}),
     #  ESP32-C6 (RISC-V, single core). The tool and SDK names are the M5Stack
     #  core's (esp-rv32 2601, esp32c6-libs 3.3.9); the port directory and the
     #  toolchain file are what the C6 port adds under ports/m5stack_riscv.
@@ -345,6 +357,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"-DARDUINO_SDK_INCLUDE_ROOT={sdk['includeRoot']}",
                 f"-DARDUINO_SDK_LIBRARY_ROOT={sdk['libraryRoot']}",
             ]
+        if name in NEEDS_PYTHON:
+            configure += [f"-DA1_PYTHON_EXECUTABLE={sys.executable}"]
         if name in NEEDS_M5_SOURCES:
             configure += [
                 f"-DM5GFX_SOURCE_ROOT={m5gfx}",

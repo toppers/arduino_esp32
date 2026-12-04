@@ -1,0 +1,142 @@
+/*
+ *  TOPPERS/FMP3 ESP32-S3 port - stock-runtime: ESP-IDF startup and Arduino
+ *  main task on FMP3
+ *
+ *  Copyright (C) 2026 by Embedded and Real-Time Systems Laboratory
+ *              Graduate School of Information Science, Nagoya Univ., JAPAN
+ *
+ *  上記著作権者は，本ソフトウェアをTOPPERSライセンス（条件は他のソー
+ *  スファイルの先頭コメントを参照）の下で利用することを許諾する．本ソ
+ *  フトウェアは無保証で提供される．
+ */
+
+/*
+ *  What the ESP-IDF startup (cpu_start.c / startup.c) and the Arduino core's
+ *  main.cpp would have done, run from the FMP3 Arduino task. Compiled with
+ *  the stock Arduino / ESP-IDF flags.
+ *
+ *  Order, as in the stock startup:
+ *    1. take the USB-Serial-JTAG console line away from the FMP3 serial
+ *       driver (HWCDC owns the peripheral from here on);
+ *    2. esp_mmu_map_init, then the ESP_SYSTEM_INIT_FN entries of the CORE and
+ *       SECONDARY stages that the linker script keeps, in priority order
+ *       (heap, esp_timer, newlib, PSRAM, flash, the VFS console, the
+ *       USB-Serial-JTAG connection monitor);
+ *    3. C++ constructors;
+ *    4. initArduino (app_main: PSRAM to the heap, NVS, init/initVariant);
+ *    5. setup() once, loop() forever.
+ */
+#include <string.h>
+#include "esp_err.h"
+#include "esp_private/startup_internal.h"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "stockrt_fmp_glue.h"
+
+extern void setup(void) __asm__("_Z5setupv");
+extern void loop(void) __asm__("_Z4loopv");
+extern void initArduino(void);
+extern void esp_mmu_map_init(void);
+extern void frt_fix_reent(void);
+extern void esp_vApplicationTickHook(void);
+
+/*
+ *  The linker script keeps only the ESP_SYSTEM_INIT_FN entries this runtime
+ *  runs (scripts/gen_stockrt_ld.py), in priority order.
+ */
+extern const esp_system_init_fn_t _esp_system_init_fn_array_start;
+extern const esp_system_init_fn_t _esp_system_init_fn_array_end;
+
+/*  C++ constructors: this toolchain emits .ctors, some objects .init_array. */
+typedef void (*ctor_t)(void);
+extern ctor_t __init_array_start[], __init_array_end[];
+extern ctor_t __ctors_start[], __ctors_end[];
+
+extern uint32_t _rtc_bss_start, _rtc_bss_end;
+
+/*
+ *  No FreeRTOS tick here: the IDF tick hooks (esp_register_freertos_tick_hook
+ *  users, notably the USB-Serial-JTAG connection monitor that HWCDC's
+ *  operator bool depends on) are driven from a periodic esp_timer instead.
+ *  The esp_timer task runs on core 0, where the init stages registered the
+ *  hooks. 10 ms: the monitor needs at least 1 ms (one SOF) between calls.
+ */
+#define STOCKRT_TICK_HOOK_PERIOD_US	10000U
+
+static void
+stockrt_tick_hook(void *arg)
+{
+	(void) arg;
+	esp_vApplicationTickHook();
+}
+
+static void
+stockrt_start_tick_hook(void)
+{
+	const esp_timer_create_args_t	args = {
+		.callback = stockrt_tick_hook,
+		.name = "stockrt_tick"
+	};
+	esp_timer_handle_t				h;
+
+	if ((esp_timer_create(&args, &h) != ESP_OK)
+			|| (esp_timer_start_periodic(h, STOCKRT_TICK_HOOK_PERIOD_US) != ESP_OK)) {
+		fg_log_error("stockrt: tick hook timer could not be started", 0, 0);
+	}
+}
+
+static void
+run_init_stage(int stage)
+{
+	const esp_system_init_fn_t	*p;
+	esp_err_t					err;
+
+	for (p = &_esp_system_init_fn_array_start; p < &_esp_system_init_fn_array_end; p++) {
+		if ((p->stage != stage) || ((p->cores & 1U) == 0U)) {
+			continue;
+		}
+		err = p->fn();
+		if (err != ESP_OK) {
+			fg_log_error("stockrt: init fn %x failed (%d)", (intptr_t) p->fn, (intptr_t) err);
+		}
+	}
+}
+
+static void
+run_ctors(void)
+{
+	ctor_t	*f;
+
+	for (f = __init_array_start; f < __init_array_end; f++) {
+		(*f)();
+	}
+	/*  .ctors runs last-to-first. */
+	for (f = __ctors_end; f > __ctors_start; ) {
+		f--;
+		if ((*f != (ctor_t) 0) && (*f != (ctor_t) -1)) {
+			(*f)();
+		}
+	}
+}
+
+void
+toppers_arduino_task(intptr_t exinf)
+{
+	(void) exinf;
+	(void) fg_console_handover();
+	memset(&_rtc_bss_start, 0, (size_t)((char *) &_rtc_bss_end - (char *) &_rtc_bss_start));
+	/*  cpu_start does this before the init stages; PSRAM mapping needs it. */
+	esp_mmu_map_init();
+	run_init_stage(ESP_SYSTEM_INIT_STAGE_CORE);
+	run_init_stage(ESP_SYSTEM_INIT_STAGE_SECONDARY);
+	frt_fix_reent();		/* stdio exists only after the init stages */
+	stockrt_start_tick_hook();
+	run_ctors();
+	initArduino();
+	fg_log_debug("stockrt: setup on core %d, internal heap free %d",
+				 fg_core(), (intptr_t) heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+	setup();
+	for (;;) {
+		loop();
+	}
+}

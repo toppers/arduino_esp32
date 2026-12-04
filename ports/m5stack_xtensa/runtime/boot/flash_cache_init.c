@@ -226,7 +226,14 @@ typedef void (*rom_idrominfo_t)(uint32_t, uint32_t, uint32_t, uint32_t, int, int
 #define ICACHE_8WAYS      1U
 #define ICACHE_LINE_32B   1U
 
-#define XIP_DROM_VADDR   0x3C100000U   /* entry16 */
+/* IROM gets MMU entries 0..TOPPERS_XIP_IROM_ENTRIES-1 and DROM starts at the
+ * entry right after them. 16 (1MB of code, DROM at 0x3C100000) for every
+ * profile but stock-runtime, whose stage passes 48 (3MB) together with a
+ * linker script generated for the same count (scripts/gen_stockrt_ld.py). */
+#ifndef TOPPERS_XIP_IROM_ENTRIES
+#define TOPPERS_XIP_IROM_ENTRIES 16U
+#endif
+#define XIP_DROM_VADDR   (0x3C000000U + ((uint32_t)(TOPPERS_XIP_IROM_ENTRIES) << 16))
 #define XIP_IROM_VADDR   0x42000000U
 #ifndef XIP_DROM_PADDR
 #define XIP_DROM_PADDR   0x00010000U   /* .flash_rodata フラッシュオフセット（Direct Boot merge_bin既定。seam-S3は-Dで上書き） */
@@ -416,7 +423,8 @@ flash_xip_map(void)
 	ROM_Cache_MMU_Init();
 	/* IROMを低エントリ、DROMを高エントリに分割（cpu_start.c相当）。
 	 * irom_bytes = irom_pages * 4(entry size)。 */
-	ROM_Cache_Set_IDROM_MMU_Size(16U * 4U, CACHE_DROM_MMU_MAX_END - 16U * 4U);  /* IROM=entry0..15 */
+	ROM_Cache_Set_IDROM_MMU_Size((uint32_t)(TOPPERS_XIP_IROM_ENTRIES) * 4U,
+								 CACHE_DROM_MMU_MAX_END - (uint32_t)(TOPPERS_XIP_IROM_ENTRIES) * 4U);
 	xputc('m');
 	rd = ROM_Cache_Dbus_MMU_Set(0U, XIP_DROM_VADDR, drom_paddr,
 							   MMU_PAGE_64K, drom_pages, 0U);

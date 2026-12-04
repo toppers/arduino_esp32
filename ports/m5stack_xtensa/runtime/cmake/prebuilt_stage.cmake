@@ -22,6 +22,10 @@ cmake_minimum_required(VERSION 3.23)
 #      @SDK_LD_ROOT@       M5Stack core同梱 ld ディレクトリ（ROM ld置き場）
 #      @SDK_LIBRARY_ROOT@  同 lib ディレクトリ（-L と -lsoc 等）
 #      @SDK_PERIPHERALS_LD@ m5-unified が追加で -T する peripherals.ld
+#      @SDK_MEMORY_ROOT@   メモリ種別のディレクトリ（stock-runtime のみ）
+#      @ARDUINO_CORE_ARCHIVE@ スケッチビルドの core.a（stock-runtime のみ）
+#    stock-runtime は LINK_MODE を渡し、manifest を schema 3 で書く
+#    （scripts/fmp3_link.py の "Schema 3"）。
 #
 #  呼び出し例（CMakeLists.txt の add_custom_command から）:
 #    cmake -DSTAGE_DIR=... -DAR=... -DGCC=... -DLIBFMP3=... -DCONSUMER_OBJS=...
@@ -142,6 +146,12 @@ endif()
 if(A1_CHIP STREQUAL "esp32")
   list(APPEND _fc_defs -DTOPPERS_ESP32_LX6)
 endif()
+#  profile 固有の追加（stock-runtime の TOPPERS_XIP_IROM_ENTRIES=48U）。
+#  他の profile では空で、コンパイル行は従来と同じ。
+if(DEFINED FLASHCACHE_DEFS AND NOT FLASHCACHE_DEFS STREQUAL "")
+  string(REPLACE "@@" ";" _fc_extra "${FLASHCACHE_DEFS}")
+  list(APPEND _fc_defs ${_fc_extra})
+endif()
 execute_process(
   COMMAND "${GCC}" -c -o "${OBJDIR}/flash_cache_init.o"
           -O2 -Wall -g -mlongcalls ${_fc_defs} "${FLASHCACHE_SRC}"
@@ -241,9 +251,19 @@ list(LENGTH _order _order_count)
 #      @SDK_LIBRARY_ROOT@   同 lib ディレクトリ
 #      @SDK_PERIPHERALS_LD@ m5-unified が追加で -T する peripherals.ld
 #      @STAGE@              このステージ自身（同梱アーカイブの -L に使う）
+#      @SDK_MEMORY_ROOT@    メモリ種別のディレクトリ（stock-runtime。qio_qspi 等）
+#      @ARDUINO_CORE_ARCHIVE@ スケッチビルドの core.a（stock-runtime。CMakeLists
+#                           側では '@' を含まない仮の名前 STOCKRT_ARDUINO_CORE_ARCHIVE
+#                           で持ち、分割した後のここで置き換える）
 #
 function(templatize_item raw out)
   set(_s "${raw}")
+  if(_s STREQUAL "STOCKRT_ARDUINO_CORE_ARCHIVE")
+    set(_s "@ARDUINO_CORE_ARCHIVE@")
+  endif()
+  if(DEFINED SDK_MEMORY_ROOT AND NOT SDK_MEMORY_ROOT STREQUAL "")
+    string(REPLACE "${SDK_MEMORY_ROOT}" "@SDK_MEMORY_ROOT@" _s "${_s}")
+  endif()
   if(DEFINED WPA_LIB_DIR AND NOT WPA_LIB_DIR STREQUAL "")
     string(REPLACE "${WPA_LIB_DIR}" "@STAGE@/lib" _s "${_s}")
   endif()
@@ -341,9 +361,24 @@ else()
   set(_arduino_json "[\n${_aj}\n  ]")
 endif()
 
+#  schema 3（stock-runtime だけ）: linkMode と、それが要る項目を足す。
+#  LINK_MODE が空の profile は schema 1 のまま、従来とバイト単位で同じ。
+set(_schema 1)
+set(_schema3_json "")
+if(DEFINED LINK_MODE AND NOT LINK_MODE STREQUAL "")
+  set(_schema 3)
+  to_json_array("${LINK_BASE_FLAGS}" _base_json)
+  to_json_array("${FORBIDDEN_MEMBERS}" _forbidden_json)
+  set(_schema3_json ",
+  \"linkMode\": \"${LINK_MODE}\",
+  \"linkBaseFlags\": ${_base_json},
+  \"linkTailFlags\": [],
+  \"forbiddenArchiveMembers\": ${_forbidden_json}")
+endif()
+
 file(WRITE "${STAGE_DIR}/link-manifest.json"
 "{
-  \"schema\": 1,
+  \"schema\": ${_schema},
   \"profile\": \"${PROFILE}\",
   \"chip\": \"${A1_CHIP}\",
   \"paddrMode\": \"runtime-mmu\",
@@ -360,7 +395,7 @@ file(WRITE "${STAGE_DIR}/link-manifest.json"
   \"objectOrder\": [
 ${_order_json}
   ],
-  \"requiredArduinoObjects\": ${_arduino_json}
+  \"requiredArduinoObjects\": ${_arduino_json}${_schema3_json}
 }
 ")
 
