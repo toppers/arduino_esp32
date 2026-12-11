@@ -38,8 +38,13 @@ M5CoreS3（PSRAM 付き、スタックチャンの本体なし）で 2026-12 に
   およそ 160 KB で一定、PSRAM も使える
 - 例題 [`StockRuntimeBasic`](../examples/StockRuntimeBasic)（`Serial`、コア 1 の
   FreeRTOS タスク、キュー、M5Unified）
+- 標準の `WiFi` ライブラリで、Android のテザリング（WPA3-SAE）に対して
+  scan → 接続 → DHCP → DNS → TCP（HTTP の HEAD）を 15 秒ごとに 90 秒間（2026-12-11）。
+  最初の接続で `AUTH_EXPIRE` が 1 回出てから約 6 秒でつながるのは、同じ AP に
+  標準ボードで繰り返しつないでも同じだった（AP 側の振る舞い）
 
-**未確認:** Wi-Fi、SD、スタックチャン本体（サーボ）、音声出力、BLE。
+**未確認:** SD、スタックチャン本体（サーボ）、音声出力、BLE、オープン AP と
+WPA2-PSK の AP。
 リンクが通ることは動くことの証明になりません（`BUILDING.md`）。
 
 ## 作り方
@@ -82,14 +87,17 @@ FMP3 が両コアを起こし、PRC1（コア 0）の Arduino タスク（`toppe
 1. USB-Serial-JTAG のコンソール割込み線（17）を FMP3 のシリアルドライバから
    外す。以後は `HWCDC`（`Serial`）がこの周辺を持つ
 2. `.rtc.bss` を消し、`esp_mmu_map_init()`
-3. リンカスクリプトが残した `ESP_SYSTEM_INIT_FN` のうち CORE と SECONDARY を
+3. ESP-IDF の `esp_perip_clk_init()` のうち Wi-Fi／BT のクロックの部分
+   （`WIFI_CLK_EN`、低電力クロックの選択、RNG）。周辺クロックを止める残りの
+   部分は、FMP3 が使っている周辺まで止めるのでやらない
+4. リンカスクリプトが残した `ESP_SYSTEM_INIT_FN` のうち CORE と SECONDARY を
    優先度順に実行（ヒープ、esp_timer、newlib、PSRAM、フラッシュ、VFS コンソール、
    USB-Serial-JTAG の接続監視）
-4. 10 ms 周期の esp_timer で FreeRTOS の tick hook を回し始める（FreeRTOS の
+5. 10 ms 周期の esp_timer で FreeRTOS の tick hook を回し始める（FreeRTOS の
    tick が無いので。`Serial` の `operator bool` が依存する接続監視がこれで動く）
-5. C++ のコンストラクタ
-6. `initArduino()`（PSRAM をヒープへ、NVS、`init`／`initVariant`）
-7. `setup()` を 1 回、`loop()` を繰り返し
+6. C++ のコンストラクタ
+7. `initArduino()`（PSRAM をヒープへ、NVS、`init`／`initVariant`）
+8. `setup()` を 1 回、`loop()` を繰り返し
 
 ### リンク
 

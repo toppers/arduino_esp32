@@ -18,7 +18,8 @@
  *  Order, as in the stock startup:
  *    1. take the USB-Serial-JTAG console line away from the FMP3 serial
  *       driver (HWCDC owns the peripheral from here on);
- *    2. esp_mmu_map_init, then the ESP_SYSTEM_INIT_FN entries of the CORE and
+ *    2. esp_mmu_map_init, the Wi-Fi / BT clocks of esp_perip_clk_init, then
+ *       the ESP_SYSTEM_INIT_FN entries of the CORE and
  *       SECONDARY stages that the linker script keeps, in priority order
  *       (heap, esp_timer, newlib, PSRAM, flash, the VFS console, the
  *       USB-Serial-JTAG connection monitor);
@@ -31,6 +32,11 @@
 #include "esp_private/startup_internal.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
+#include "esp_private/periph_ctrl.h"
+#include "soc/periph_defs.h"
+#include "soc/soc.h"
+#include "soc/syscon_reg.h"
+#include "soc/system_reg.h"
 #include "stockrt_fmp_glue.h"
 
 extern void setup(void) __asm__("_Z5setupv");
@@ -85,6 +91,31 @@ stockrt_start_tick_hook(void)
 	}
 }
 
+/*
+ *  The Wi-Fi / BT part of the IDF's esp_perip_clk_init(), which cpu_start
+ *  calls and this runtime does not. Without it WIFI_CLK_EN keeps its reset
+ *  value, SYSTEM_BT_BASEBAND_EN (bit 11) is missing, and esp_phy_enable()
+ *  asserts on PHY_INIT_MODEM_CLOCK_REQUIRED_BITS when Wi-Fi starts.
+ *
+ *  The rest of esp_perip_clk_init() gates off the clocks of peripherals it
+ *  thinks unused (PERIP_CLK_EN0/1); that is left out, since FMP3 is already
+ *  running on some of them.
+ */
+static void
+stockrt_modem_clk_init(void)
+{
+	CLEAR_PERI_REG_MASK(SYSTEM_WIFI_CLK_EN_REG, SYSTEM_WIFI_CLK_I2C_CLK_EN
+						| SYSTEM_WIFI_CLK_UNUSED_BIT12 | SYSTEM_WIFI_CLK_SDIO_HOST_EN);
+	SET_PERI_REG_MASK(SYSTEM_WIFI_CLK_EN_REG, SYSTEM_WIFI_CLK_EN);
+
+	/*  Wi-Fi light-sleep clock: the RTC slow clock. */
+	REG_SET_FIELD(SYSTEM_BT_LPCK_DIV_INT_REG, SYSTEM_BT_LPCK_DIV_NUM, 0);
+	CLEAR_PERI_REG_MASK(SYSTEM_BT_LPCK_DIV_FRAC_REG, SYSTEM_LPCLK_SEL_8M);
+	SET_PERI_REG_MASK(SYSTEM_BT_LPCK_DIV_FRAC_REG, SYSTEM_LPCLK_SEL_RTC_SLOW);
+
+	periph_module_enable(PERIPH_RNG_MODULE);
+}
+
 static void
 run_init_stage(int stage)
 {
@@ -127,6 +158,7 @@ toppers_arduino_task(intptr_t exinf)
 	memset(&_rtc_bss_start, 0, (size_t)((char *) &_rtc_bss_end - (char *) &_rtc_bss_start));
 	/*  cpu_start does this before the init stages; PSRAM mapping needs it. */
 	esp_mmu_map_init();
+	stockrt_modem_clk_init();
 	run_init_stage(ESP_SYSTEM_INIT_STAGE_CORE);
 	run_init_stage(ESP_SYSTEM_INIT_STAGE_SECONDARY);
 	frt_fix_reent();		/* stdio exists only after the init stages */
