@@ -14,10 +14,15 @@
  *  FMP3. Compiled with the FMP3 stage flags.
  *
  *  Each allocation gets a CPU interrupt line of its own on PRC1 (core 0):
- *  the level-1 lines stockrt_app.cfg declares with CFG_INT/CRE_ISR, all
- *  handled by stockrt_intr_isr(line). The peripheral source is routed to the
- *  line in the core 0 interrupt matrix. No sharing: one source per line, so
- *  at most six allocations can be live at a time.
+ *  the lines stockrt_app.cfg declares with CFG_INT/CRE_ISR, all handled by
+ *  stockrt_intr_isr(line). The peripheral source is routed to the line in
+ *  the core 0 interrupt matrix. No sharing: one source per line, so at most
+ *  eight allocations can be live at a time - six level-1 lines and the two
+ *  level-3 lines 23 and 27 (the port's _kernel_l3int_entry; level 2 has no
+ *  entry). A request that names no level gets the IDF default, levels 1..3
+ *  (ESP_INTR_FLAG_LOWMED), and takes a level-1 line first; one that asks
+ *  for level 1 only never gets a level-3 line. A real application (LCD, SD,
+ *  I2C, audio, then AES during the Wi-Fi handshake) took a seventh line.
  *
  *  Line 13 is not among them: it is the FMP3 inter-processor interrupt
  *  (chip_ipi.h, XT_IPI_INTNUM). Line 17 is the USB-Serial-JTAG console line
@@ -42,6 +47,10 @@
 #define ESP_ERR_NO_MEM			0x101
 #define ESP_ERR_INVALID_ARG		0x102
 #define ESP_ERR_INVALID_STATE	0x103
+#define ESP_INTR_FLAG_LEVEL1	(1 << 1)
+#define ESP_INTR_FLAG_LEVEL3	(1 << 3)
+#define ESP_INTR_FLAG_LEVELMASK	0x7E		/* LEVEL1..LEVEL6 */
+#define ESP_INTR_FLAG_LOWMED	0x0E		/* LEVEL1..LEVEL3: the IDF default */
 #define ESP_INTR_FLAG_SHARED	(1 << 8)
 #define ESP_INTR_FLAG_IRAM		(1 << 10)
 #define ESP_INTR_FLAG_INTRDISABLED	(1 << 11)
@@ -62,9 +71,17 @@ struct intr_handle_data_t {
 
 static struct intr_handle_data_t	stockrt_line[STOCKRT_NLINE];
 
-/*  Lines declared in stockrt_app.cfg for the allocator, in allocation order.
- *  All are level 1 (EXTERN_LEVEL); 13 is the FMP3 IPI and must stay out. */
-static const uint8_t	stockrt_alloc_lines[] = { 4, 5, 8, 9, 12, 18 };
+/*  Lines declared in stockrt_app.cfg for the allocator, in allocation order,
+ *  with their Xtensa level. All are EXTERN_LEVEL; 13 is the FMP3 IPI and
+ *  must stay out. */
+static const struct {
+	uint8_t		line;
+	uint8_t		level;
+} stockrt_alloc_lines[] = {
+	{ 4, 1 }, { 5, 1 }, { 8, 1 }, { 9, 1 }, { 12, 1 }, { 18, 1 },
+	{ 23, 3 }, { 27, 3 }
+};
+#define STOCKRT_NALLOC	(sizeof(stockrt_alloc_lines) / sizeof(stockrt_alloc_lines[0]))
 /*  Lines declared for xt_set_interrupt_handler users. */
 static const uint32_t	stockrt_xt_mask = 0x0000000FU;
 
@@ -83,6 +100,21 @@ stockrt_line_enable(uint32_t line, bool on)
 
 	if (ercd != E_OK) {
 		stockrt_intr_n_ctx_fail++;
+	}
+}
+
+/*  Who holds the lines, for the "no free line" report. */
+static void
+stockrt_intr_log_lines(void)
+{
+	uint32_t	n;
+
+	for (n = 0U; n < STOCKRT_NLINE; n++) {
+		if (stockrt_line[n].in_use) {
+			syslog_3(LOG_ERROR, "stockrt_intr:   line %d %s %d", (int) n,
+					 stockrt_line[n].xt ? (intptr_t) "xt handler" : (intptr_t) "source",
+					 stockrt_line[n].xt ? 0 : stockrt_line[n].source);
+		}
 	}
 }
 
@@ -110,6 +142,7 @@ esp_intr_alloc_intrstatus(int source, int flags, uint32_t intrstatusreg,
 	struct intr_handle_data_t	*h = NULL;
 	uint32_t					i;
 	int							locked;
+	int							levels;
 
 	if ((source < 0) || (source > 98)) {
 		return(ESP_ERR_INVALID_ARG);
@@ -117,10 +150,15 @@ esp_intr_alloc_intrstatus(int source, int flags, uint32_t intrstatusreg,
 	if ((flags & ESP_INTR_FLAG_SHARED) != 0) {
 		stockrt_intr_n_flag_shared++;
 	}
+	levels = flags & ESP_INTR_FLAG_LEVELMASK;
+	if (levels == 0) {
+		levels = ESP_INTR_FLAG_LOWMED;
+	}
 	locked = fg_lock();
-	for (i = 0U; i < sizeof(stockrt_alloc_lines); i++) {
-		if (!stockrt_line[stockrt_alloc_lines[i]].in_use) {
-			h = &stockrt_line[stockrt_alloc_lines[i]];
+	for (i = 0U; i < STOCKRT_NALLOC; i++) {
+		if (((levels & (1 << stockrt_alloc_lines[i].level)) != 0)
+				&& !stockrt_line[stockrt_alloc_lines[i].line].in_use) {
+			h = &stockrt_line[stockrt_alloc_lines[i].line];
 			h->in_use = true;
 			break;
 		}
@@ -130,7 +168,9 @@ esp_intr_alloc_intrstatus(int source, int flags, uint32_t intrstatusreg,
 	}
 	if (h == NULL) {
 		stockrt_intr_n_fail++;
-		syslog_1(LOG_ERROR, "stockrt_intr: no free line (source=%d)", source);
+		syslog_2(LOG_ERROR, "stockrt_intr: no free line (source=%d flags=0x%x)",
+				 source, flags);
+		stockrt_intr_log_lines();
 		return(ESP_ERR_NO_MEM);
 	}
 	h->line = (uint32_t)(h - stockrt_line);
