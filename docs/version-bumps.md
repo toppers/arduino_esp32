@@ -495,3 +495,17 @@ CoreS3 実機（書き込みは `arduino-cli upload`、利用者と同じ経路�
   変わらない。**
 - **次のリリースは `--reuse-driver-from` を使えない。** `fmp3_link.py` が動いたので
   `make_package_index.py` が拒否する（fail-closed）。凍結ドライバを作り直すこと。
+
+## 2026-12-25: 0.8.0-preview1 の準備（stock-runtime を配布物へ）
+
+試作の `stock-runtime`（[`stock-runtime.md`](stock-runtime.md)）を `esp32s3` の配布
+ステージに加え、CoreS3 のメニューに experimental の名前のまま出す。プレビュー版として
+pre-release で出すので、`latest` は 0.7.0 のまま動かない（`BUILDING.md` の 5 章）。
+依存の版（core 3.3.9、M5Unified 0.2.22、M5GFX 0.2.29）は動かしていない。
+
+- **リンクドライバは driver 4 → 5**（manifest schema 3）。0.7.0 までのドライバは
+  再利用できないので、3 ホスト分を凍結し直す。
+- **既存の構成の配布バイト列も動く。** 割込み復帰の LCOUNT ガードを Xtensa の全構成
+  から外したため（ROM の `strlen()` が短い長さを返す）。ESP32-S3 は `minimal`・
+  `m5-unified`・`wifi-connect` を CoreS3 の実機で確かめた。**ESP32（LX6）は
+  ビルドまでで、実機では確かめていない。**

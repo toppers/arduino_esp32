@@ -87,6 +87,11 @@ https://github.com/toppers/arduino_esp32/releases/latest/download/package_topper
 
 このURLは版が上がっても変わりません。追加は最初の一度だけです。
 
+> **プレビュー版（`-preview`の付く版）は、上のURLには出ません。** 試すときは
+> 上のURLを、その版のリリースページに書いてあるURLへ**置き換えて**ください
+> （ファイル名が同じなので、2つを並べると片方がもう片方を上書きします）。
+> 正式版へ戻すときは、URLを元に戻してから`Boards Manager`で版を選び直します。
+
 必要なツールチェーン（`esp-x32`、`esptool_py`、SDK、FMP3リンクドライバ）は
 ボードマネージャが自動で取得します。ZIPの手動追加やスクリプトの実行は不要です。
 
@@ -241,6 +246,30 @@ magicのせいでそのままでは起動しません（先頭8 KBを消して�
 | `M5Unified + Dual Core` | LCD、touch、RTC、PMIC、IMU。SMP（PRC1／PRC2）で起動 | `M5Unified` |
 | `WiFi` | scan（資格情報不要）、Open／WPA接続、DHCP、DNS、TCP | `WiFiScan`、`WiFiConnect` |
 | `Bluetooth Classic (SPP)` | SPPサーバ。**M5Coreのみ**（ESP32-S3にBR/EDRは無い） | `BluetoothSPP` |
+| `Stock libraries on FMP3 (experimental)` | **試作、M5CoreS3のみ。** 標準のM5Stack coreとESP-IDFのライブラリ（`Serial`、`Wire`、`WiFi`、`SD`など）をそのまま使う。下記 | `StockRuntimeBasic` |
+
+### `Stock libraries on FMP3 (experimental)`（M5CoreS3、試作）
+
+標準のM5Stackボード用のスケッチを、そのままFMP3の上で動かすための構成です。
+M5Stack coreとESP-IDFのライブラリは標準ボードと同じものをリンクし、FreeRTOSだけを
+FMP3の上の互換層に置き換えます。`M5Unified`などのライブラリも、ライブラリ
+マネージャから入れた標準のものを使います（ToppersFMP3のヘッダは使いません）。
+
+M5CoreS3とスタックチャンの実機で確認したのは次の範囲です。
+
+- 画面（アバターの表示）、カメラ、スピーカー、マイク、SD、頭のLED
+- Wi-Fi（AndroidテザリングのWPA3-SAE）とHTTPS
+- サーボの動作と、音楽に合わせた連続動作（左右約±85°、上下約30〜80°）
+
+確認していないこと、制限:
+
+- **BLE、オープンAP、WPA2-PSKのAP、M5CoreS3以外の機種は未確認です。**
+- サーボを連続回転（PWM）で回す動作は未確認です
+- 標準ボードより、内部ヒープの空きが少なくなります（スタックチャンの実アプリで
+  最小約31 KB、標準ボードは約68 KB）。サーボの位置の読み取りの失敗も多めです
+  （同じ条件で1.5〜1.9%、標準ボードは0.75%）
+- `setup()`／`loop()`はコア1、割込みはすべてコア0で動きます
+- FreeRTOSのAPIは互換層で、動的に作れるタスクは24個までです
 
 > **Bluetooth Classicは接続に認証を要求しません。** SPPサーバは
 > `ESP_SPP_SEC_NONE`で起動するので、電波の届く範囲の誰でも、ペアリングを
@@ -529,7 +558,8 @@ WPA2-PSK／WPA3-SAEの追加アクセスポイントでの互換性。
 
 ## 制約
 
-- **ESP32-S3の3板は、WPA3移行モード（WPA2/WPA3混在）のAPにSTA接続できません。**
+- **ESP32-S3の3板の`WiFi`構成は、WPA3移行モード（WPA2/WPA3混在）のAPにSTA接続できません**
+  （試作の`Stock libraries on FMP3 (experimental)`は同じAPに接続できます）。
   `reason=17`（`IE_IN_4WAY_DIFFERS`）で4-way handshakeの最終段だけが落ちます
   （scan・認証・アソシエーションは通ります）。原因はSDKのWi-Fi blob側にあり、
   **このポートでは回避できません**——APがbeaconに載せるRSNXEをESP32-S3のblobが
@@ -538,11 +568,12 @@ WPA2-PSK／WPA3-SAEの追加アクセスポイントでの互換性。
   （設定で外す口はありません）が落とします。**ESP32（LX6）の2板は同じAPに
   繋がります**ので、板固有でもこのポート固有でもなく、チップのblobの差です。
   WPA2専用のAPならS3でも繋がる見込みですが未実測です。
-- **M5Stack Arduino coreのランタイムはリンクされません。** FMP3がカーネルなので、
+- **M5Stack Arduino coreのランタイムはリンクされません**（試作の
+  `Stock libraries on FMP3 (experimental)`を除く）。FMP3がカーネルなので、
   core自身のランタイムもFreeRTOSも像に入りません。帰結として**`Serial`・`delay()`・
   `millis()`・`micros()`・`Wire`・`SPI`は使えません**。`<Wire.h>`や`<SPI.h>`を
   includeするライブラリ、`Serial`や`delay()`を呼ぶライブラリは、**どの
-  `Tools > FMP3 Runtime`を選んでもリンクできません**（例: `M5-RoverC`は`<Wire.h>`を
+  `Tools > FMP3 Runtime`を選んでもリンクできません**（試作の構成を除く。例: `M5-RoverC`は`<Wire.h>`を
   引くので使えません）。リンク時に`i2cInit`／`xQueueCreateMutex`／`delay`などが
   未定義になった場合は、リンクドライバが`--- why ---`として理由を説明します。
   **代わりに各ランタイムのAPIを使ってください**——`M5Unified + Dual Core`なら

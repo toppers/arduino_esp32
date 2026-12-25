@@ -4,14 +4,13 @@
  *  Tools > FMP3 Runtime > Stock libraries on FMP3 (experimental) を選んで
  *  ビルドする。この構成では M5Stack コアと ESP-IDF のライブラリ（Serial,
  *  M5Unified, Wi-Fi, SD, ...）を標準の M5Stack ボードと同じものとして
- *  リンクし、FreeRTOS だけを FMP3 の上の互換層に置き換える。既定の
- *  パッケージには入っていない（BUILDING.md の --profiles stock-runtime で
- *  ステージを作った場合にだけメニューに出る）。
+ *  リンクし、FreeRTOS だけを FMP3 の上の互換層に置き換える。
+ *  メニューに出るのは M5CoreS3 だけ。
  *
  *  やること:
  *    - コア 1 に FreeRTOS のタスクを 1 つ作り、1 秒ごとに数を数えて
  *      キューへ送る
- *    - loop()（コア 0）がキューから受け取り、画面とシリアルへ出す
+ *    - loop()（標準と同じコア 1）がキューから受け取り、画面とシリアルへ出す
  *
  *  ToppersFMP3 のヘッダは 1 つも使わない。標準の M5Stack ボード
  *  （FreeRTOS 上）でも同じスケッチがそのまま動く。

@@ -228,18 +228,14 @@ MENU_ENTRIES = [
 #  profiles does not show a menu entry that cannot build.
 EXPERIMENTAL_ENTRY = ("aio", "All-in-one (experimental)", "all-in-one")
 
-#  EXPERIMENTAL: the stock M5Stack core and ESP-IDF libraries (Wi-Fi, SD,
-#  M5Unified, ...) linked as they are, on FMP3 with a FreeRTOS API in place
-#  of FreeRTOS (docs/stock-runtime.md). ESP32-S3 only - the stage's linker
-#  script is generated from the S3 SDK's sections.ld - and offered only when
-#  its stage is present, like the all-in-one entry. Keyed by chip like
-#  CHIP_ONLY_ENTRIES, so a stray stage directory cannot put it on an esp32
-#  board.
+#  EXPERIMENTAL, but shipped from 0.8.0-preview1 on: the stock M5Stack core
+#  and ESP-IDF libraries (Wi-Fi, SD, M5Unified, ...) linked as they are, on
+#  FMP3 with a FreeRTOS API in place of FreeRTOS (docs/stock-runtime.md).
+#  ESP32-S3 only - the stage's linker script is generated from the S3 SDK's
+#  sections.ld - so it is a row of CHIP_ONLY_ENTRIES below, next to Bluetooth
+#  Classic.
 STOCK_RUNTIME_ENTRY = ("stockrt", "Stock libraries on FMP3 (experimental)",
                        "stock-runtime")
-EXPERIMENTAL_CHIP_ENTRIES = {
-    "esp32s3": [STOCK_RUNTIME_ENTRY],
-}
 #  Board properties a menu entry sets besides the profile. The stock-runtime
 #  link needs two things only its recipe uses: the SDK's memory-type
 #  directory (where the stock link finds libspi_flash.a and friends) and the
@@ -264,6 +260,7 @@ ENTRY_PROPERTIES = {
 #  board.
 CHIP_ONLY_ENTRIES = {
     "esp32": [("btclassic", "Bluetooth Classic (SPP)", "bt-classic")],
+    "esp32s3": [STOCK_RUNTIME_ENTRY],
 }
 
 
@@ -539,7 +536,6 @@ def board_lines(source_boards: Path, board_id: str,
     if (stage_root / EXPERIMENTAL_ENTRY[2]).is_dir():
         entries.append(EXPERIMENTAL_ENTRY)
     entries.extend(CHIP_ONLY_ENTRIES.get(chip, []))
-    entries.extend(EXPERIMENTAL_CHIP_ENTRIES.get(chip, []))
     skip = BOARD_SKIP_ENTRIES.get(board_id, set())
     for key, label, profile in entries:
         if key in skip:
@@ -936,8 +932,6 @@ def main(argv: list[str] | None = None) -> int:
         if (chip_root / EXPERIMENTAL_ENTRY[2]).is_dir():
             offered.add(EXPERIMENTAL_ENTRY[2])
         offered.update(profile for _, _, profile in CHIP_ONLY_ENTRIES.get(chip, []))
-        offered.update(profile for _, _, profile
-                       in EXPERIMENTAL_CHIP_ENTRIES.get(chip, []))
         present = {p.name for p in chip_root.iterdir() if p.is_dir()}
         for stage in sorted(p for p in chip_root.iterdir() if p.is_dir()):
             if not (stage / "link-manifest.json").is_file():

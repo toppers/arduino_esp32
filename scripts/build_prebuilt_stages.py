@@ -43,14 +43,15 @@ SHIPPED_PROFILES = ["minimal", "m5-unified", "wifi-connect"]
 #  bt-classic is LX6 only: the ESP32-S3 has no Bluetooth Classic at all, so
 #  it is not a profile the CoreS3 board can offer. build() refuses it for any
 #  other chip rather than producing a stage no board can select.
-CHIP_ONLY_PROFILES = {"bt-classic": "esp32"}
+#
+#  stock-runtime is ESP32-S3 only: the stock M5Stack core and ESP-IDF archives
+#  on FMP3 with FreeRTOS reimplemented (ports/m5stack_xtensa/runtime/stockrt,
+#  docs/stock-runtime.md), linked with a script generated from the S3 SDK's
+#  sections.ld. It ships from 0.8.0-preview1 on, still labelled experimental
+#  in the menu. Like bt-classic it is not in the default set, so it needs its
+#  own call (BUILDING.md).
+CHIP_ONLY_PROFILES = {"bt-classic": "esp32", "stock-runtime": "esp32s3"}
 
-#  'stock-runtime' is EXPERIMENTAL too, and ESP32-S3 only: the stock M5Stack
-#  core and ESP-IDF archives on FMP3 with FreeRTOS reimplemented
-#  (ports/m5stack_xtensa/runtime/stockrt, docs/stock-runtime.md). Not in the
-#  default set and not shipped. Unlike bt-classic it is not in
-#  CHIP_ONLY_PROFILES - that table means "shipped for this chip only" to the
-#  release tables - so the chip restriction is the CHIPS rows' profiles below.
 ALL_PROFILES = SHIPPED_PROFILES + ["all-in-one", "bt-classic", "stock-runtime"]
 
 #  profile -> (application name, application directory, is it outside ports/)

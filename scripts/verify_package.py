@@ -124,11 +124,11 @@ PROFILES = {
     #  is the composition itself (M5GFX and the Wi-Fi stack in one sketch);
     #  the other two are the same link checks every profile carries.
     "aio": ["M5UnifiedWiFi", "Blink", "LibraryInfo"],
-    #  EXPERIMENTAL, like aio: run only when --profiles names it, against a
-    #  platform installed from a stock-runtime stage. StockRuntimeBasic is
-    #  the stock-library sketch itself (Serial, a FreeRTOS task on core 1, a
-    #  queue, M5Unified). None of the other examples apply: they include
-    #  ToppersFMP3 headers whose objects call into the FMP3 runtimes.
+    #  Labelled experimental in the menu, but shipped, so it is part of the
+    #  release matrix. StockRuntimeBasic is the stock-library sketch itself
+    #  (Serial, a FreeRTOS task on core 1, a queue, M5Unified). None of the
+    #  other examples apply: they include ToppersFMP3 headers whose objects
+    #  call into the FMP3 runtimes.
     "stockrt": ["StockRuntimeBasic"],
 }
 
@@ -136,7 +136,7 @@ PROFILES = {
 #  --profiles, so the numbers a release quotes do not move when one is added,
 #  and the drift test holds them against their own table rather than against
 #  the release allowlist (which, correctly, does not list them).
-EXPERIMENTAL_PROFILES = {"aio", "stockrt"}
+EXPERIMENTAL_PROFILES = {"aio"}
 
 #  board -> the menu options that board offers. Every board the platform
 #  offers is a row here, and verifying one says nothing about another: the
@@ -163,7 +163,9 @@ EXPERIMENTAL_PROFILES = {"aio", "stockrt"}
 #  Adding a board is adding a row (the value is a set; the order the builds
 #  run in is that of sorted(PROFILES), unchanged from before the table).
 BOARD_PROFILES = {
-    "m5cores3_fmp3": {"minimal", "m5", "wificonnect"},
+    #  stockrt is the CoreS3's alone: the other ESP32-S3 boards decline it in
+    #  install_platform.BOARD_SKIP_ENTRIES until they have been run.
+    "m5cores3_fmp3": {"minimal", "m5", "wificonnect", "stockrt"},
     "m5sticks3_fmp3": {"minimal", "m5", "wificonnect"},
     #  The M5AtomS3Lite (ESP32-S3) has no display, so it starts with the
     #  M5NanoC6's pair; whether m5 is offered at all is decided on hardware
@@ -192,11 +194,8 @@ BOARD_PROFILES = {
 #  aio CONTAINS m5-unified, so its boards are the boards that offer m5: the
 #  two ESP32-S3 boards with a display and the M5Core. install_platform's
 #  BOARD_SKIP_ENTRIES subtracts the display-less boards from both at once.
-#
-#  stockrt is offered on the ESP32-S3 boards that have not declined it in
-#  BOARD_SKIP_ENTRIES, which today is the CoreS3 alone.
 EXPERIMENTAL_BOARD_PROFILES = {
-    "m5cores3_fmp3": {"aio", "stockrt"},
+    "m5cores3_fmp3": {"aio"},
     "m5sticks3_fmp3": {"aio"},
     "m5core_fmp3": {"aio"},
 }

@@ -95,8 +95,15 @@ ninja が「やることなし」と判断した建て直しのあとも manifes
 （2026-09-29 に実際にそうなった。`.built` は stage の外にあり、配布物には入りません）。
 **ただし警告は見落とせます。**建て直したときは上の行を明示的に叩いてください。
 
+**`stock-runtime` も同じ扱いです**（0.8.0-preview1 から配布。`esp32s3` 専用で、
+メニューに出るのは M5CoreS3 だけ）。既定では建たないので、明示的に叩きます。
+
+```bash
+python scripts/build_prebuilt_stages.py --chip esp32s3 --profiles stock-runtime
+```
+
 CI（`.github/workflows/verify-package.yml`）は 5 チップのループとは別に
-この呼び出しを持っています。
+この 2 つの呼び出しを持っています。
 
 ### M5NanoC6（ESP32-C6）のステージ
 
@@ -462,6 +469,12 @@ M5AtomLite の 16 本と例題 AtomLiteRgb（各 wificonnect 板に 1 本）が�
 - **pre-release で公開してはいけません。**
   `releases/latest/download/…` は pre-release を除外するので、
   README が案内している URL が**全員に 404 を返します。**
+  **例外はプレビュー版です。** 正式版が `latest` に残っている限り、その URL は
+  正式版を返し続けるので、`-preview` の付く版は逆に**必ず** pre-release で出します
+  （正式版として出すと、`latest` がプレビュー版に変わって全員に配られます）。
+  試す人には、そのタグの URL
+  （`releases/download/v<版>/package_toppers_index.json`）を案内してください。
+  公開後は、`latest` の index が前の正式版のままであることも確かめます。
 - **イメージの SHA-256 をリリースノートに載せないでください。**
   カーネルのバナー文字列が `third_party/fmp3_core/syssvc/banner.c` の
   `__DATE__` / `__TIME__` を含むため、**ステージを建て直すと必ず変わります**

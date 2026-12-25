@@ -127,6 +127,10 @@ jobs:
             --core-version "$CORE_VERSION" \
             --m5gfx-source "$sketchbook/libraries/M5GFX/src" \
             --m5unified-source "$sketchbook/libraries/M5Unified/src"
+          #  stock-runtime likewise: shipped, esp32s3 only, own call.
+          python scripts/build_prebuilt_stages.py \
+            --chip esp32s3 --profiles stock-runtime \
+            --core-version "$CORE_VERSION"
 
       - name: Assemble the platform
         #  The parent stage root, so every chip's boards go into one platform.
@@ -153,7 +157,7 @@ jobs:
           #  packaging/release-allowlist.json prebuiltStages, which
           #  check_release_artifacts.py holds the release against.
           for spec in \
-              "esp32s3:minimal m5-unified wifi-connect" \
+              "esp32s3:minimal m5-unified wifi-connect stock-runtime" \
               "esp32:minimal m5-unified wifi-connect bt-classic" \
               "esp32c6:minimal wifi-connect" \
               "esp32c5:minimal wifi-connect" \
@@ -172,6 +176,14 @@ jobs:
           #  to pass.
           if grep -q "^m5cores3_fmp3\.menu\.FMP3Runtime\.btclassic=" "$root/boards.txt"; then
             echo "CoreS3 must not offer btclassic (it has no BR/EDR radio)"
+            exit 1
+          fi
+          #  stock-runtime has run on the CoreS3 only; the other ESP32-S3
+          #  boards decline it (install_platform.BOARD_SKIP_ENTRIES).
+          grep -q "^m5cores3_fmp3\.menu\.FMP3Runtime\.stockrt=" "$root/boards.txt" \
+            || { echo "CoreS3 does not offer the stockrt menu entry"; exit 1; }
+          if grep "\.menu\.FMP3Runtime\.stockrt=" "$root/boards.txt" | grep -v "^m5cores3_fmp3\."; then
+            echo "only the CoreS3 may offer stockrt"
             exit 1
           fi
           #  The M5NanoC6 has no display and no BR/EDR radio: neither the m5

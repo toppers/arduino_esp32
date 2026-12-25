@@ -11,7 +11,7 @@ It builds through build_prebuilt_stages.py - the same script, the same
 arguments, the same SDK and toolchain resolution (arduino_sdk.resolve) that
 the release uses - once per chip, with every profile that chip ships:
 
-    esp32s3   minimal  m5-unified  wifi-connect
+    esp32s3   minimal  m5-unified  wifi-connect  stock-runtime
     esp32     minimal  m5-unified  wifi-connect  bt-classic
     esp32c6   minimal  wifi-connect              (only with --chips esp32c6)
 
