@@ -225,6 +225,13 @@ typedef void (*rom_idrominfo_t)(uint32_t, uint32_t, uint32_t, uint32_t, int, int
 #define ICACHE_SIZE_16KB  0U
 #define ICACHE_8WAYS      1U
 #define ICACHE_LINE_32B   1U
+/* The ROM function takes BYTES (it compares the size with 0x4000), as ESP-IDF's
+ * cpu_start.c passes them, not the enumerators above: with those it selects the
+ * 32KB cache, whose second bank is SRAM0 0x40374000-0x40378000. That is what
+ * every profile but stock-runtime runs with, and their IRAM starts at
+ * 0x40378000 accordingly. stock-runtime puts code in that bank
+ * (scripts/gen_stockrt_ld.py), so its stage defines TOPPERS_XIP_ICACHE_STOCK
+ * and gets the stock 16KB cache. */
 
 /* IROM gets MMU entries 0..TOPPERS_XIP_IROM_ENTRIES-1 and DROM starts at the
  * entry right after them. 16 (1MB of code, DROM at 0x3C100000) for every
@@ -418,7 +425,11 @@ flash_xip_map(void)
 	 */
 	xputc('[');
 	/* ICacheのモードを設定してから有効化する（これが命令フェッチの鍵） */
+#ifdef TOPPERS_XIP_ICACHE_STOCK
+	ROM_config_icache_mode(0x4000U, 8U, 32U);
+#else
 	ROM_config_icache_mode(ICACHE_SIZE_16KB, ICACHE_8WAYS, ICACHE_LINE_32B);
+#endif
 	xputc('M');
 	ROM_Cache_MMU_Init();
 	/* IROMを低エントリ、DROMを高エントリに分割（cpu_start.c相当）。

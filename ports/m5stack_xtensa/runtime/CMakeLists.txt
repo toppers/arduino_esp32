@@ -1462,7 +1462,7 @@ if(FMP3_RUNTIME_PROFILE STREQUAL "stock-runtime")
     #  lose by link order instead of failing.
     set(PREBUILT_FORBIDDEN_MEMBERS
         "libfreertos.a(*)@@libesp_hw_support.a(intr_alloc.c.obj)@@libesp_system.a(esp_ipc.c.obj)@@libesp_system.a(crosscore_int.c.obj)")
-    set(PREBUILT_FLASHCACHE_DEFS "-DTOPPERS_XIP_IROM_ENTRIES=48U")
+    set(PREBUILT_FLASHCACHE_DEFS "-DTOPPERS_XIP_IROM_ENTRIES=48U@@-DTOPPERS_XIP_ICACHE_STOCK")
     set(PREBUILT_PERIPHERALS_LD "${STOCKRT_PERIPHERALS_LD}")
     set(PREBUILT_SDK_MEMORY_ROOT "${STOCKRT_SDK_MEMORY_ROOT}")
 endif()

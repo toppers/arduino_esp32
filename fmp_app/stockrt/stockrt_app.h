@@ -14,6 +14,7 @@
 #include <kernel.h>
 
 extern void toppers_arduino_task(EXINF exinf);
+extern void stockrt_intr_init(void);
 extern void stockrt_intr_isr(EXINF exinf);
 extern void stockrt_init_hook(EXINF exinf);
 #endif

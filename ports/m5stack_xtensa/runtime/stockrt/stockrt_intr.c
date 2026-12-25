@@ -13,16 +13,28 @@
  *  The ESP-IDF interrupt allocator (every public symbol of intr_alloc.c) on
  *  FMP3. Compiled with the FMP3 stage flags.
  *
- *  Each allocation gets a CPU interrupt line of its own on PRC1 (core 0):
- *  the lines stockrt_app.cfg declares with CFG_INT/CRE_ISR, all handled by
- *  stockrt_intr_isr(line). The peripheral source is routed to the line in
- *  the core 0 interrupt matrix. No sharing: one source per line, so at most
- *  eight allocations can be live at a time - six level-1 lines and the two
- *  level-3 lines 23 and 27 (the port's _kernel_l3int_entry; level 2 has no
- *  entry). A request that names no level gets the IDF default, levels 1..3
- *  (ESP_INTR_FLAG_LOWMED), and takes a level-1 line first; one that asks
- *  for level 1 only never gets a level-3 line. A real application (LCD, SD,
- *  I2C, audio, then AES during the Wi-Fi handshake) took a seventh line.
+ *  stockrt_app.cfg declares eight CPU interrupt lines of PRC1 (core 0) for
+ *  it with CFG_INT/CRE_ISR, all handled by stockrt_intr_isr(line): six
+ *  level-1 lines and the two level-3 lines 23 and 27 (the port's
+ *  _kernel_l3int_entry; level 2 has no entry). A request that names no level
+ *  gets the IDF default, levels 1..3 (ESP_INTR_FLAG_LOWMED), and takes a
+ *  level-1 line first; one that asks for level 1 only never gets a level-3
+ *  line.
+ *
+ *  While a line is free, an allocation gets it alone. After that, lines are
+ *  shared, whether or not the caller passed ESP_INTR_FLAG_SHARED: the
+ *  Stackchan application needs eleven sources at once (camera, two I2C
+ *  ports, SPI, RMT, timer, USB, then RSA, AES and the servo UART) and no
+ *  caller knows how few lines there are. The ISR of a shared line reads the
+ *  interrupt matrix's raw status of each source, which does not depend on
+ *  the routing, and calls the handlers whose source is asserted. A source
+ *  has one route, so a second allocation of it joins the line of the first.
+ *
+ *  esp_intr_enable/esp_intr_disable route the source to its line or away
+ *  from it, as the IDF does; they never touch INTENABLE. INTENABLE is per
+ *  core, so ena_int() from a task on PRC2 cannot enable a line of PRC1, and
+ *  it fails while the CPU is locked. The lines are therefore enabled once,
+ *  by TA_ENAINT in the cfg, and stay enabled.
  *
  *  Line 13 is not among them: it is the FMP3 inter-processor interrupt
  *  (chip_ipi.h, XT_IPI_INTNUM). Line 17 is the USB-Serial-JTAG console line
@@ -38,15 +50,21 @@
 #include <stdbool.h>
 #include "stockrt_fmp_glue.h"
 
-#define STOCKRT_NLINE				32
+#define STOCKRT_NXT				4		/* lines 0..3 */
+#define STOCKRT_NHANDLE			32		/* live allocations */
+#define STOCKRT_NSHARE			8		/* handlers on one line */
 #define INTR_CORE0_MAP_BASE		0x600C2000U
 #define INTR_MAP_REG(src)		((volatile uint32_t *)(uintptr_t)(INTR_CORE0_MAP_BASE + (uint32_t)(src) * 4U))
 #define INTR_MAP_DISABLED		6U		/* internal timer line: an external source never fires it */
+/*  Raw status of the sources, 32 per register, whatever they are routed to. */
+#define INTR_STATUS_REG(src)	((volatile uint32_t *)(uintptr_t)(INTR_CORE0_MAP_BASE + 0x18CU + ((uint32_t)(src) / 32U) * 4U))
+#define STOCKRT_NSOURCE			99
 
 #define ESP_OK					0
 #define ESP_ERR_NO_MEM			0x101
 #define ESP_ERR_INVALID_ARG		0x102
 #define ESP_ERR_INVALID_STATE	0x103
+#define ESP_ERR_NOT_FOUND		0x105
 #define ESP_INTR_FLAG_LEVEL1	(1 << 1)
 #define ESP_INTR_FLAG_LEVEL3	(1 << 3)
 #define ESP_INTR_FLAG_LEVELMASK	0x7E		/* LEVEL1..LEVEL6 */
@@ -58,18 +76,21 @@
 typedef void (*stockrt_handler_t)(void *);
 
 struct intr_handle_data_t {
-	uint32_t				line;
+	uint8_t					index;		/* into stockrt_alloc_lines */
+	bool					in_use;
+	volatile bool			enabled;
 	int						source;
 	volatile uint32_t		*status_reg;
 	uint32_t				status_mask;
 	stockrt_handler_t			handler;
 	void					*arg;
-	bool					in_use;
-	bool					xt;			/* installed through xt_set_interrupt_handler */
-	volatile uint32_t		count;
 };
 
-static struct intr_handle_data_t	stockrt_line[STOCKRT_NLINE];
+/*  Handlers installed through xt_set_interrupt_handler, by line. */
+static struct {
+	stockrt_handler_t			handler;
+	void					*arg;
+} stockrt_xt[STOCKRT_NXT];
 
 /*  Lines declared in stockrt_app.cfg for the allocator, in allocation order,
  *  with their Xtensa level. All are EXTERN_LEVEL; 13 is the FMP3 IPI and
@@ -85,9 +106,14 @@ static const struct {
 /*  Lines declared for xt_set_interrupt_handler users. */
 static const uint32_t	stockrt_xt_mask = 0x0000000FU;
 
+static struct intr_handle_data_t	stockrt_handle[STOCKRT_NHANDLE];
+/*  The handles on each allocator line. The ISR reads this without the lock,
+ *  so a slot is written last on allocation and first on release. */
+static struct intr_handle_data_t	*volatile stockrt_slot[STOCKRT_NALLOC][STOCKRT_NSHARE];
+
 volatile uint32_t	stockrt_intr_n_alloc;
 volatile uint32_t	stockrt_intr_n_fail;
-volatile uint32_t	stockrt_intr_n_flag_shared;
+volatile uint32_t	stockrt_intr_n_shared;		/* allocations that joined a line */
 volatile uint32_t	stockrt_intr_n_ctx_fail;
 volatile uint32_t	stockrt_intr_n_spurious;
 volatile uint32_t	stockrt_intr_n_source_calls;
@@ -103,35 +129,224 @@ stockrt_line_enable(uint32_t line, bool on)
 	}
 }
 
-/*  Who holds the lines, for the "no free line" report. */
+/*
+ *  Before the kernel starts dispatching: drop routes to our lines that a CPU
+ *  reset left in the matrix. The lines are already enabled, and a level
+ *  interrupt nobody handles would never let go of the CPU.
+ */
+void
+stockrt_intr_init(void)
+{
+	uint32_t	lines = stockrt_xt_mask;
+	uint32_t	i;
+
+	for (i = 0U; i < STOCKRT_NALLOC; i++) {
+		lines |= 1U << stockrt_alloc_lines[i].line;
+	}
+	for (i = 0U; i < STOCKRT_NSOURCE; i++) {
+		if (((lines >> (*INTR_MAP_REG(i) & 0x1FU)) & 1U) != 0U) {
+			*INTR_MAP_REG(i) = INTR_MAP_DISABLED;
+		}
+	}
+}
+
+/*  Who holds the lines, for the report of a failed allocation. */
 static void
 stockrt_intr_log_lines(void)
 {
-	uint32_t	n;
+	const struct intr_handle_data_t	*h;
+	uint32_t	i;
 
-	for (n = 0U; n < STOCKRT_NLINE; n++) {
-		if (stockrt_line[n].in_use) {
-			syslog_3(LOG_ERROR, "stockrt_intr:   line %d %s %d", (int) n,
-					 stockrt_line[n].xt ? (intptr_t) "xt handler" : (intptr_t) "source",
-					 stockrt_line[n].xt ? 0 : stockrt_line[n].source);
+	for (i = 0U; i < STOCKRT_NHANDLE; i++) {
+		h = &stockrt_handle[i];
+		if (h->in_use) {
+			syslog_2(LOG_ERROR, "stockrt_intr:   line %d source %d",
+					 (int) stockrt_alloc_lines[h->index].line, h->source);
 		}
 	}
+}
+
+/*  Route a source to its line while any of its handles is enabled. Call
+ *  with the lock held. */
+static void
+stockrt_intr_route(const struct intr_handle_data_t *h)
+{
+	const struct intr_handle_data_t	*other;
+	uint32_t	to = INTR_MAP_DISABLED;
+	uint32_t	i;
+
+	for (i = 0U; i < STOCKRT_NSHARE; i++) {
+		other = stockrt_slot[h->index][i];
+		if ((other != NULL) && (other->source == h->source) && other->enabled) {
+			to = stockrt_alloc_lines[h->index].line;
+			break;
+		}
+	}
+	*INTR_MAP_REG(h->source) = to;
+	/*  Read back: the write has reached the matrix when this returns. */
+	(void) *INTR_MAP_REG(h->source);
+}
+
+static void
+stockrt_intr_xt_isr(uint32_t line)
+{
+	stockrt_handler_t	handler = stockrt_xt[line].handler;
+
+	if (handler == NULL) {
+		stockrt_intr_n_spurious++;
+		return;
+	}
+	handler(stockrt_xt[line].arg);
 }
 
 void
 stockrt_intr_isr(EXINF exinf)
 {
-	struct intr_handle_data_t	*h = &stockrt_line[(uint32_t) exinf];
+	uint32_t					line = (uint32_t) exinf;
+	struct intr_handle_data_t	*h;
+	uint32_t					index, i;
+	bool						called = false;
 
-	if (h->handler == NULL) {
+	if (line < STOCKRT_NXT) {
+		stockrt_intr_xt_isr(line);
+		return;
+	}
+	for (index = 0U; stockrt_alloc_lines[index].line != line; index++) {
+		if (index == STOCKRT_NALLOC - 1U) {
+			stockrt_intr_n_spurious++;
+			return;
+		}
+	}
+	for (i = 0U; i < STOCKRT_NSHARE; i++) {
+		h = stockrt_slot[index][i];
+		if ((h == NULL) || !h->enabled
+				|| ((*INTR_STATUS_REG(h->source) & (1U << ((uint32_t) h->source % 32U))) == 0U)
+				|| ((h->status_reg != NULL)
+					&& ((*h->status_reg & h->status_mask) == 0U))) {
+			continue;
+		}
+		called = true;
+		h->handler(h->arg);
+	}
+	if (!called) {
 		stockrt_intr_n_spurious++;
-		return;
 	}
-	if ((h->status_reg != NULL) && ((*h->status_reg & h->status_mask) == 0U)) {
-		return;
+}
+
+/*
+ *  Pick the line for an allocation: the line its source is on already, the
+ *  line of bind, else the allowed line with the fewest handlers, the first
+ *  of them in allocation order (so a free line before any sharing).
+ *  Returns its index, or -1. Call with the lock held.
+ */
+static int
+stockrt_intr_pick(int source, int levels, const struct intr_handle_data_t *bind)
+{
+	const struct intr_handle_data_t	*h;
+	uint32_t	n[STOCKRT_NALLOC];
+	uint32_t	i, k;
+	int			fixed = (bind != NULL) ? (int) bind->index : -1;
+	int			best = -1;
+
+	for (i = 0U; i < STOCKRT_NALLOC; i++) {
+		n[i] = 0U;
+		for (k = 0U; k < STOCKRT_NSHARE; k++) {
+			h = stockrt_slot[i][k];
+			if (h != NULL) {
+				n[i]++;
+				if (h->source == source) {
+					if ((bind != NULL) && (bind->index != i)) {
+						return(-1);
+					}
+					fixed = (int) i;
+				}
+			}
+		}
 	}
-	h->count++;
-	h->handler(h->arg);
+	for (i = 0U; i < STOCKRT_NALLOC; i++) {
+		if (((fixed >= 0) && ((uint32_t) fixed != i))
+				|| ((levels & (1 << stockrt_alloc_lines[i].level)) == 0)
+				|| (n[i] >= STOCKRT_NSHARE)) {
+			continue;
+		}
+		if ((best < 0) || (n[i] < n[best])) {
+			best = (int) i;
+		}
+	}
+	return(best);
+}
+
+int
+esp_intr_alloc_intrstatus_bind(int source, int flags, uint32_t intrstatusreg,
+							   uint32_t intrstatusmask, stockrt_handler_t handler,
+							   void *arg, struct intr_handle_data_t *shared_handle,
+							   struct intr_handle_data_t **ret_handle)
+{
+	struct intr_handle_data_t	*h = NULL;
+	uint32_t					i;
+	uint32_t					others = 0U;
+	int							index;
+	int							locked;
+	int							levels;
+
+	if ((source < 0) || (source >= STOCKRT_NSOURCE) || (handler == NULL)
+			|| ((shared_handle != NULL) && !shared_handle->in_use)) {
+		return(ESP_ERR_INVALID_ARG);
+	}
+	levels = flags & ESP_INTR_FLAG_LEVELMASK;
+	if (levels == 0) {
+		levels = ESP_INTR_FLAG_LOWMED;
+	}
+	locked = fg_lock();
+	index = stockrt_intr_pick(source, levels, shared_handle);
+	for (i = 0U; (index >= 0) && (i < STOCKRT_NHANDLE); i++) {
+		if (!stockrt_handle[i].in_use) {
+			h = &stockrt_handle[i];
+			break;
+		}
+	}
+	if (h != NULL) {
+		h->in_use = true;
+		h->index = (uint8_t) index;
+		h->source = source;
+		h->status_reg = (intrstatusreg != 0U)
+						? (volatile uint32_t *)(uintptr_t) intrstatusreg : NULL;
+		h->status_mask = intrstatusmask;
+		h->handler = handler;
+		h->arg = arg;
+		h->enabled = ((flags & ESP_INTR_FLAG_INTRDISABLED) == 0);
+		/*  The caller may get the first interrupt before this returns. */
+		if (ret_handle != NULL) {
+			*ret_handle = h;
+		}
+		Asm("memw" ::: "memory");
+		for (i = 0U; i < STOCKRT_NSHARE; i++) {
+			if (stockrt_slot[index][i] != NULL) {
+				others++;
+			}
+		}
+		for (i = 0U; stockrt_slot[index][i] != NULL; i++) {
+		}
+		stockrt_slot[index][i] = h;
+		stockrt_intr_route(h);
+	}
+	if (locked) {
+		fg_unlock();
+	}
+	if (h == NULL) {
+		stockrt_intr_n_fail++;
+		syslog_2(LOG_ERROR, "stockrt_intr: no line for source %d (flags=0x%x)",
+				 source, flags);
+		stockrt_intr_log_lines();
+		return((index < 0) ? ESP_ERR_NOT_FOUND : ESP_ERR_NO_MEM);
+	}
+	stockrt_intr_n_alloc++;
+	if (others != 0U) {
+		stockrt_intr_n_shared++;
+	}
+	syslog_3(LOG_INFO, "stockrt_intr: source %d -> line %d (%d others)", source,
+			 (int) stockrt_alloc_lines[index].line, (int) others);
+	return(ESP_OK);
 }
 
 int
@@ -139,59 +354,8 @@ esp_intr_alloc_intrstatus(int source, int flags, uint32_t intrstatusreg,
 						  uint32_t intrstatusmask, stockrt_handler_t handler,
 						  void *arg, struct intr_handle_data_t **ret_handle)
 {
-	struct intr_handle_data_t	*h = NULL;
-	uint32_t					i;
-	int							locked;
-	int							levels;
-
-	if ((source < 0) || (source > 98)) {
-		return(ESP_ERR_INVALID_ARG);
-	}
-	if ((flags & ESP_INTR_FLAG_SHARED) != 0) {
-		stockrt_intr_n_flag_shared++;
-	}
-	levels = flags & ESP_INTR_FLAG_LEVELMASK;
-	if (levels == 0) {
-		levels = ESP_INTR_FLAG_LOWMED;
-	}
-	locked = fg_lock();
-	for (i = 0U; i < STOCKRT_NALLOC; i++) {
-		if (((levels & (1 << stockrt_alloc_lines[i].level)) != 0)
-				&& !stockrt_line[stockrt_alloc_lines[i].line].in_use) {
-			h = &stockrt_line[stockrt_alloc_lines[i].line];
-			h->in_use = true;
-			break;
-		}
-	}
-	if (locked) {
-		fg_unlock();
-	}
-	if (h == NULL) {
-		stockrt_intr_n_fail++;
-		syslog_2(LOG_ERROR, "stockrt_intr: no free line (source=%d flags=0x%x)",
-				 source, flags);
-		stockrt_intr_log_lines();
-		return(ESP_ERR_NO_MEM);
-	}
-	h->line = (uint32_t)(h - stockrt_line);
-	h->source = source;
-	h->status_reg = (intrstatusreg != 0U)
-					? (volatile uint32_t *)(uintptr_t) intrstatusreg : NULL;
-	h->status_mask = intrstatusmask;
-	h->arg = arg;
-	h->xt = false;
-	h->count = 0U;
-	h->handler = handler;
-	*INTR_MAP_REG(source) = h->line;
-	if ((flags & ESP_INTR_FLAG_INTRDISABLED) == 0) {
-		stockrt_line_enable(h->line, true);
-	}
-	stockrt_intr_n_alloc++;
-	syslog_2(LOG_DEBUG, "stockrt_intr: source %d -> line %d", source, (int) h->line);
-	if (ret_handle != NULL) {
-		*ret_handle = h;
-	}
-	return(ESP_OK);
+	return(esp_intr_alloc_intrstatus_bind(source, flags, intrstatusreg, intrstatusmask,
+										  handler, arg, NULL, ret_handle));
 }
 
 int
@@ -203,58 +367,69 @@ esp_intr_alloc(int source, int flags, stockrt_handler_t handler, void *arg,
 
 int
 esp_intr_alloc_bind(int source, int flags, stockrt_handler_t handler, void *arg,
-					void *shared_handle, struct intr_handle_data_t **ret_handle)
+					struct intr_handle_data_t *shared_handle,
+					struct intr_handle_data_t **ret_handle)
 {
-	(void) shared_handle;
-	return(esp_intr_alloc_intrstatus(source, flags, 0U, 0U, handler, arg, ret_handle));
+	return(esp_intr_alloc_intrstatus_bind(source, flags, 0U, 0U, handler, arg,
+										  shared_handle, ret_handle));
 }
 
-int
-esp_intr_alloc_intrstatus_bind(int source, int flags, uint32_t reg, uint32_t mask,
-							   stockrt_handler_t handler, void *arg,
-							   void *shared_handle, struct intr_handle_data_t **ret_handle)
+static int
+stockrt_intr_set_enabled(struct intr_handle_data_t *h, bool enabled)
 {
-	(void) shared_handle;
-	return(esp_intr_alloc_intrstatus(source, flags, reg, mask, handler, arg, ret_handle));
+	int		locked;
+
+	if ((h == NULL) || !h->in_use) {
+		return(ESP_ERR_INVALID_ARG);
+	}
+	locked = fg_lock();
+	h->enabled = enabled;
+	stockrt_intr_route(h);
+	if (locked) {
+		fg_unlock();
+	}
+	return(ESP_OK);
 }
 
 int
 esp_intr_free(struct intr_handle_data_t *h)
 {
-	if ((h == NULL) || !h->in_use || h->xt) {
+	uint32_t	i;
+	int			locked;
+
+	if (stockrt_intr_set_enabled(h, false) != ESP_OK) {
 		return(ESP_ERR_INVALID_ARG);
 	}
-	stockrt_line_enable(h->line, false);
-	*INTR_MAP_REG(h->source) = INTR_MAP_DISABLED;
-	h->handler = NULL;
+	locked = fg_lock();
+	for (i = 0U; i < STOCKRT_NSHARE; i++) {
+		if (stockrt_slot[h->index][i] == h) {
+			stockrt_slot[h->index][i] = NULL;
+		}
+	}
+	Asm("memw" ::: "memory");
 	h->in_use = false;
+	if (locked) {
+		fg_unlock();
+	}
 	return(ESP_OK);
 }
 
 int
 esp_intr_enable(struct intr_handle_data_t *h)
 {
-	if ((h == NULL) || !h->in_use) {
-		return(ESP_ERR_INVALID_ARG);
-	}
-	stockrt_line_enable(h->line, true);
-	return(ESP_OK);
+	return(stockrt_intr_set_enabled(h, true));
 }
 
 int
 esp_intr_disable(struct intr_handle_data_t *h)
 {
-	if ((h == NULL) || !h->in_use) {
-		return(ESP_ERR_INVALID_ARG);
-	}
-	stockrt_line_enable(h->line, false);
-	return(ESP_OK);
+	return(stockrt_intr_set_enabled(h, false));
 }
 
 int
 esp_intr_get_intno(struct intr_handle_data_t *h)
 {
-	return(((h != NULL) && h->in_use) ? (int) h->line : -1);
+	return(((h != NULL) && h->in_use) ? (int) stockrt_alloc_lines[h->index].line : -1);
 }
 
 int
@@ -287,21 +462,15 @@ typedef void (*xt_handler)(void *);
 xt_handler
 xt_set_interrupt_handler(int n, xt_handler f, void *arg)
 {
-	struct intr_handle_data_t	*h;
-	xt_handler					old;
+	xt_handler	old;
 
-	if ((n < 0) || (n >= STOCKRT_NLINE) || ((stockrt_xt_mask & (1U << n)) == 0U)) {
+	if ((n < 0) || (n >= STOCKRT_NXT)) {
 		syslog_1(LOG_ERROR, "stockrt_intr: xt_set_interrupt_handler(%d) not on a declared line", n);
 		return(NULL);
 	}
-	h = &stockrt_line[n];
-	old = h->handler;
-	h->line = (uint32_t) n;
-	h->status_reg = NULL;
-	h->arg = arg;
-	h->handler = f;
-	h->xt = true;
-	h->in_use = (f != NULL);
+	old = stockrt_xt[n].handler;
+	stockrt_xt[n].arg = arg;
+	stockrt_xt[n].handler = f;
 	syslog_1(LOG_DEBUG, "stockrt_intr: xt handler on line %d", n);
 	return(old);
 }
@@ -309,7 +478,7 @@ xt_set_interrupt_handler(int n, xt_handler f, void *arg)
 void *
 xt_get_interrupt_handler_arg(int n)
 {
-	return(((n >= 0) && (n < STOCKRT_NLINE)) ? stockrt_line[n].arg : NULL);
+	return(((n >= 0) && (n < STOCKRT_NXT)) ? stockrt_xt[n].arg : NULL);
 }
 
 unsigned int
@@ -317,7 +486,7 @@ xt_ints_on(unsigned int mask)
 {
 	uint32_t	n;
 
-	for (n = 0U; n < 4U; n++) {
+	for (n = 0U; n < STOCKRT_NXT; n++) {
 		if ((mask & stockrt_xt_mask & (1U << n)) != 0U) {
 			stockrt_line_enable(n, true);
 		}
@@ -330,7 +499,7 @@ xt_ints_off(unsigned int mask)
 {
 	uint32_t	n;
 
-	for (n = 0U; n < 4U; n++) {
+	for (n = 0U; n < STOCKRT_NXT; n++) {
 		if ((mask & stockrt_xt_mask & (1U << n)) != 0U) {
 			stockrt_line_enable(n, false);
 		}

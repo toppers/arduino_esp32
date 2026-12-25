@@ -720,11 +720,21 @@ PY
   ファイル名を変えたらこの表も変えてください。同じ理由で、`sections.ld` が
   DRAM に置く rodata を持つファイルは、生成時に `sections.ld` から読み取って
   `.flash_rodata` の総括規則から外しています。
+- **stock-runtime の IRAM の先頭と命令キャッシュの容量は組で変えてください。**
+  IRAM を `0x40374000` から使えるのは、命令キャッシュが 16 KB のときだけです
+  （`flash_cache_init.c` の `TOPPERS_XIP_ICACHE_STOCK`）。32 KB にすると、
+  その 16 KB をキャッシュが上書きし、起動直後に不正命令で止まります。
+  ROM の `rom_config_instruction_cache_mode` の引数はバイト数です。
 - **stock-runtime の割込みアロケータに線 13 を渡さないでください。** 線 13 は
   FMP3 のプロセッサ間割込み（`XT_IPI_INTNUM`）で、cfg の ISR とは別に
   処理されます。アロケータに渡すと、周辺の割込みとプロセッサ間割込みが
   同じ線に乗り、どちらかが黙って失われます（`stockrt_intr.c` の
   `stockrt_alloc_lines`）。線 17 はコンソールで、起動時に外しています。
+- **stock-runtime の割込みアロケータの線は `TA_ENAINT` のままにしてください。**
+  アロケータは線を起動時から許可したままにし、割込みマトリクスの配線で要因ごとに
+  止めます。`ena_int` はコアごとなので、コア 1 のタスクから呼んでもコア 0 の線は
+  許可されません。`stockrt_app.cfg` の `CFG_INT` を `TA_NULL` に戻すと、
+  確保は成功したまま割込みが**黙って**届かなくなります。
 - **stock-runtime の禁止メンバー一覧を緩めないでください。**
   `libfreertos.a`、`intr_alloc.c.obj`、`esp_ipc.c.obj`、`crosscore_int.c.obj`
   はステージ側の実装と二重になります。リンクは常に

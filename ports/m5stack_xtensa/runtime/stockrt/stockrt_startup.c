@@ -25,7 +25,10 @@
  *       USB-Serial-JTAG connection monitor);
  *    3. C++ constructors;
  *    4. initArduino (app_main: PSRAM to the heap, NVS, init/initVariant);
- *    5. setup() once, loop() forever.
+ *    5. move to core 1 (CONFIG_ARDUINO_RUNNING_CORE), where the stock core
+ *       runs its loopTask, away from Wi-Fi, esp_timer and the interrupts,
+ *       which stay on core 0;
+ *    6. setup() once, loop() forever.
  */
 #include <string.h>
 #include "esp_err.h"
@@ -165,6 +168,9 @@ toppers_arduino_task(intptr_t exinf)
 	stockrt_start_tick_hook();
 	run_ctors();
 	initArduino();
+	if (!fg_move_self(CONFIG_ARDUINO_RUNNING_CORE)) {
+		fg_log_error("stockrt: could not move to core %d", CONFIG_ARDUINO_RUNNING_CORE, 0);
+	}
 	fg_log_debug("stockrt: setup on core %d, internal heap free %d",
 				 fg_core(), (intptr_t) heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 	setup();

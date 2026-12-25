@@ -81,6 +81,12 @@ def replace_line(text: str, prefix: str, new: str) -> str:
     return "\n".join(lines)
 
 
+def insert_before_line(text: str, line: str, new: str) -> str:
+    if text.count("\n" + line + "\n") != 1:
+        raise SystemExit(f"gen_stockrt_ld: line not found exactly once:\n{line}")
+    return text.replace("\n" + line + "\n", "\n" + new + line + "\n")
+
+
 def insert_after(text: str, anchor: str, new: str) -> str:
     return replace_once(text, anchor, anchor + new)
 
@@ -112,16 +118,29 @@ def generate(source: str, sections: str) -> str:
         f"  DROM (r)  : ORIGIN = 0x{0x3C000000 + (IROM_ENTRIES << 16):08X},"
         f" LENGTH = 4096k   /* stock-runtime: from entry {IROM_ENTRIES} */")
 
-    #  IRAM 64k -> 96k: the stock IDF noflash code and the runtime objects
-    #  above. DRAM starts where IRAM now ends (same SRAM, I/D aliases).
+    #  IRAM from 0x40374000, as in the stock layout: with a 16KB instruction
+    #  cache the first 16KB are SRAM0, which has no data-bus alias, so using
+    #  them costs no heap. The rest is SRAM1 (0x40378000 is 0x3FC88000 on the
+    #  data bus). The two regions overlap here; .dram_dummy below moves the
+    #  data past the end of the code.
     ld = replace_line(
         ld, "  IRAM (rwx): ORIGIN = 0x40378000, LENGTH = 64k",
-        "  IRAM (rwx): ORIGIN = 0x40378000, LENGTH = 96k"
-        "     /* stock-runtime: phys 0x3FC88000-0x3FCA0000 */")
+        "  IRAM (rwx): ORIGIN = 0x40374000, LENGTH = 112k"
+        "    /* stock-runtime: SRAM0 16k, then phys 0x3FC88000-0x3FCA0000 */")
     ld = replace_line(
         ld, "  DRAM (rw) : ORIGIN = 0x3FC98000, LENGTH = 0x43700",
-        "  DRAM (rw) : ORIGIN = 0x3FCA0000, LENGTH = 0x3B700"
-        " /* stock-runtime: phys 0x3FCA0000-0x3FCDB700 */")
+        "  DRAM (rw) : ORIGIN = 0x3FC88000, LENGTH = 0x53700"
+        " /* stock-runtime: phys 0x3FC88000-0x3FCDB700, see .dram_dummy */")
+    #  16 bytes of padding for the CPU's instruction prefetch, as in the
+    #  stock sections.ld.
+    ld = insert_before_line(
+        ld, "  .data : ALIGN(4)",
+        "  /* stock-runtime: skip the SRAM1 the code above occupies */\n"
+        "  _iram_end = ALIGN(ADDR(.iram_boot) + SIZEOF(.iram_boot) + 16, 16);\n"
+        "  .dram_dummy (NOLOAD) :\n"
+        "  {\n"
+        "    . += MAX(_iram_end, 0x40378000) - 0x40378000;\n"
+        "  } > DRAM\n")
 
     #  Code that must run with the cache off: the stock rules, then the
     #  runtime objects. Earlier rules win, so these go ahead of the flash
@@ -200,7 +219,6 @@ def generate(source: str, sections: str) -> str:
         "  _data_end = __idata_end;\n"
         "  _bss_end = __bss_end;\n"
         "  _iram_start = 0x40374000;\n"
-        "  _iram_end = 0x40390000;\n"
         "  _rtc_text_start = 0x600FE000;\n"
         "  _rtc_text_end = 0x600FE000;\n"
         "  _rtc_fast_start = 0x600FE000;\n"

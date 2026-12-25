@@ -293,6 +293,16 @@ fg_task_core(int tskid)
 	return((int) rtsk.prcid - 1);
 }
 
+/*
+ *  Move the calling task to a core. Only a task of a CLS_ALL_* class may
+ *  move (ARDUINO_TASK), and not while it holds the lock.
+ */
+int
+fg_move_self(int core)
+{
+	return(mig_tsk(TSK_SELF, (ID)(core + 1)) == E_OK);
+}
+
 int
 fg_chg_pri(int tskid, int fmp_pri)
 {

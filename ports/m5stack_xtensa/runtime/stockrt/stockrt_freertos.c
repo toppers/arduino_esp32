@@ -253,9 +253,11 @@ frt_create(TaskFunction_t pxTaskCode, const char * const pcName,
 	t->stack_size = (uint32_t) size;
 	t->fn = pxTaskCode;
 	t->arg = pvParameters;
-	/*  No affinity: the creating core, as a FreeRTOS SMP scheduler would
-	 *  most likely pick it anyway. */
-	core = ((xCoreID == 0) || (xCoreID == 1)) ? (int) xCoreID : fg_core();
+	/*  No affinity: core 0. FreeRTOS would run such a task on whichever core
+	 *  is free; an FMP3 task stays where it is started, and core 1 has the
+	 *  Arduino loop and what sketches pin next to it. Without time slicing
+	 *  a task put there waits for all of them. */
+	core = (xCoreID == 1) ? 1 : 0;
 	t->magic = TCB_MAGIC;
 	/*  Register before activation: the task may run and look itself up
 	 *  before fg_task_create returns. The ID is not known yet, so the entry

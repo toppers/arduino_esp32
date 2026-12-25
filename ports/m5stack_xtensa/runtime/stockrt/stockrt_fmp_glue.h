@@ -39,6 +39,7 @@ int			fg_task_terminate(int tskid);	/* ter_tsk + del_tsk */
 int			fg_task_reap(int tskid);		/* del_tsk if dormant; 1 if deleted */
 void		fg_task_exit(void) __attribute__((noreturn));
 int			fg_task_core(int tskid);
+int			fg_move_self(int core);			/* 1 on success */
 int			fg_chg_pri(int tskid, int fmp_pri);
 int			fg_max_tskid(void);
 void		fg_dis_dsp(void);
