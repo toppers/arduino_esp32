@@ -108,20 +108,6 @@ volatile uint32_t _kernel_intenable_mask[TNUM_PRCID] = { 0U };
  */
 volatile uint32_t _kernel_cfgint_mask[TNUM_PRCID] = { 0U };
 
-/*
- *  LCOUNT暴走ガードの診断用per-core変数（宣言はcore_kernel_impl.h）
- *
- *  実験W：core_support.Sの.Lret_do_restoreが
- *  例外フレームからLCOUNTを復元する際、値が閾値（LCOUNT_GUARD_THRESHOLD、
- *  約100万回転）以上なら破壊された異常値とみなして0へ置換する。その際に
- *  ヒット回数・異常値そのもの・復帰先PC（中断PC）をここへ記録する
- *  （movi/addx4/s32iでアセンブリから直接アクセス）。
- *  guard_cnt[]が非ゼロ＝ガードが発動した実績あり（=破壊は実在した）を示す。
- */
-volatile uint32_t _kernel_lcount_guard_cnt[TNUM_PRCID] = { 0U };  /* ヒット回数 */
-volatile uint32_t _kernel_lcount_guard_val[TNUM_PRCID] = { 0U };  /* 最後の異常値 */
-volatile uint32_t _kernel_lcount_guard_pc[TNUM_PRCID]  = { 0U };  /* そのときの復帰先PC */
-
 #if TNUM_PRCID >= 2
 #define CORE_INTENABLE_INIT   ((1U << 6) | (1U << 13))   /* tick(INT6)|IPI(INT13) */
 #else

@@ -132,7 +132,7 @@ _start:
 	 * 残置値が残り得る。LCOUNT>0 かつ LEND がこの先実行するコード範囲を指す場合、
 	 * PCがLENDへ達すると暗黙にLBEGへループバックし制御が暴走する
 	 * （ROM memcpy(dst=0x60)の二重フォールトストームと同一機序）。
-	 * arch層のLCOUNT暴走ガード（core_support.S）は
+	 * arch層のループレジスタの退避・復元（core_support.S）は
 	 * 割込み/例外エントリ経路にのみ効き、カーネル起動前のブート初期経路
 	 * ——flash_xip_map()、および hardware_init_hook（flash上の.textの最初の
 	 * 命令フェッチ）——はカバーしない。この残置値がflash .textの実行アドレス域を

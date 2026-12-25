@@ -178,9 +178,6 @@ set(STOCKRT_KERNEL_DEFS "")
 if(FMP3_RUNTIME_PROFILE STREQUAL "stock-runtime")
     set(STOCKRT_KERNEL_DEFS
         TOPPERS_S3_CPU_FREQ_MHZ=240
-        #  割込み復帰の LCOUNT ガードは ROM の strlen() を途中で打ち切る
-        #  （core_support.S）。
-        TOPPERS_OMIT_LCOUNT_GUARD
         #  アイドル中は waiti でコアを止める。回り続けると、240 MHz では
         #  サーボの UART の受信が化ける（docs/stock-runtime.md）。
         TOPPERS_IDLE_WAITI)

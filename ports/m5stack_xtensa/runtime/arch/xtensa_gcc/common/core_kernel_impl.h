@@ -551,18 +551,6 @@ raise_int(INTNO intno)
 extern volatile uint32_t _kernel_intenable_mask[TNUM_PRCID];
 
 /*
- *  LCOUNT暴走ガードの診断用per-core変数（実体はcore_kernel_impl.c）
- *
- *  実験W：core_support.Sの.Lret_do_restoreが
- *  異常なLCOUNT（閾値0x00100000以上）を検出して0へ置換した際に、ヒット
- *  回数・異常値・復帰先PC（中断PC）を記録する。診断recorder（diag_recorder.c）
- *  やアプリの周期出力から非ゼロ時のみ表示する用途を想定。
- */
-extern volatile uint32_t _kernel_lcount_guard_cnt[TNUM_PRCID];
-extern volatile uint32_t _kernel_lcount_guard_val[TNUM_PRCID];
-extern volatile uint32_t _kernel_lcount_guard_pc[TNUM_PRCID];
-
-/*
  *  割込み要求ライン単位の許可／禁止
  *
  *  XtensaのINTENABLE特殊レジスタ（1ビット/割込み番号）を操作する。合わせて

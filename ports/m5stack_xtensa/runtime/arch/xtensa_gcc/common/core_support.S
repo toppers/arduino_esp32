@@ -93,45 +93,19 @@
  *  未知の穴」として明記していたものそのものと考えられる。本ブロックを
  *  有効化することで、退避・復元自体が機能するようになり、この経路の暴走は
  *  原理的に解消される（ネストしたZOL利用が中断側の状態を破壊しなくなる）。
- *  下記のLCOUNTサニティガードは、それでもなお残る別経路（例外フレーム上の
- *  F_lcountスロットそのものへの直接OOB書込み等）に対する多層防御として
- *  引き続き有効。
+ *
+ *  ★LCOUNTの値を検査して書き換えないこと：
+ *  以前は、復元時に0xF0000000以上のLCOUNTを異常値とみなして0へ置換する
+ *  ガードを、上の修正後も予備として残していた。しかしloop命令は回数レジスタが
+ *  0だとLCOUNT=0xFFFFFFFFになり、ROMのstrlen()はこれを「終端が見つかるまで
+ *  回る」ループとして使う。その最中に割り込まれるとガードがループを打ち切り、
+ *  strlen()が途中の長さを返していた（S3実測で数千〜数万回に1回）。回数0の
+ *  loopnezも、ループを飛ばしたあとに0xFFFFFFFFを残す。大きなLCOUNTは異常の
+ *  しるしではないので、退避した値をそのまま復元する（ESP-IDFと同じ動作）。
  */
 #ifndef XCHAL_HAVE_LOOPS
 #define XCHAL_HAVE_LOOPS 1
 #endif
-
-/*
- *  LCOUNT暴走ガード閾値
- *
- *  当初案の0x00100000（約100万回転、「正当なZOLはROM memcpy等の手書きasm
- *  のみで100万回転未満」という想定）は誤りだったため0xF0000000へ変更した：
- *  QEMU実測（sample1を190秒ソーク）で、**gccのdoloop最適化がC言語の
- *  カウントループにもZOL（loop命令）を生成する**ことが判明し、sample1の
- *  consume_time()のビジーループが正当にLCOUNT≈0x3da73e0（約6400万）を
- *  使っていた（旧閾値では毎tick誤発動し、正当なループを勝手に打ち切って
- *  いた＝190秒で20693回ヒット）。
- *
- *  0xF0000000（約40億回転）なら、正当なloop命令でこの値に達するには
- *  カウント引数が0xF0000001以上（240MHzで17秒超の単一ループ）必要で
- *  現実的に存在しない一方、実際の暴走はLCOUNT=0xFFFFFFFF（ラップ由来、
- *  実機実測。追記53/54）から始まり、ガードが検査するのは割込みエントリ
- *  時点の退避値＝ラップ直後〜高々数百万回転しか進んでいない値
- *  （0xFFF*****台）なので、確実に閾値以上に留まり検出できる。
- */
-#define LCOUNT_GUARD_THRESHOLD  0xF0000000
-
-/*
- *  TOPPERS_OMIT_LCOUNT_GUARD：ガードを組み込まず、退避したLCOUNTをそのまま
- *  復元する（ESP-IDFと同じ動作）。
- *
- *  ★上の「正当なloop命令では到達しない」は誤りである。loop命令は回数レジスタが
- *  0だとLCOUNT=0xFFFFFFFFになり、ROMのstrlen()はこれを「終端が見つかるまで
- *  回る」ループとして使う（S3実測：19文字のstrlen()の割込み時の退避値は
- *  0xFFFFFFFA）。その最中に割り込まれるとガードがLCOUNTを0にし、strlen()は
- *  途中の長さを返す（S3実測で約2万回に1回。FatFsのファイル名の照合が外れ、
- *  存在するファイルがENOENTになった）。
- */
 
 	.text
 
@@ -833,53 +807,7 @@ _kernel_l1int_entry:
 	wsr     a2, LBEG
 	l32i    a2, a1, F_lend
 	wsr     a2, LEND
-	/*
-	 * LCOUNT暴走ガード：
-	 * WiFi動作中、LCOUNTに0xFFFFFFFF（ラップ由来の異常値。実機実測で発動時の
-	 * 退避値は毎回正確に0xFFFFFFFF）が載った状態が反復的に発生する。これを
-	 * 無検査でLCOUNTへ書き戻すと、復帰PCがZOLループ範囲内だった場合に
-	 * ROM memcpy等のZOLループが約43億回転の暴走掃射になり、上位DRAM約170KBを
-	 * RXデータで埋め尽くす（実機JTAGで現行犯確認済み：PC=ROM memcpy内s32i.n、
-	 * LCOUNT=0xFFFFCE53、コピー済みバイト数が0xFFFFFFFF-LCOUNTと厳密一致）。
-	 *
-	 * 閾値LCOUNT_GUARD_THRESHOLD（0xF0000000。根拠はファイル冒頭の定義コメント
-	 * 参照）以上なら異常値とみなし、0へ置換して復元する（LCOUNT=0ならループ
-	 * バックが起きず、中断していたZOLは現在の反復で自然終了する。半端なコピー
-	 * になるがフレーム1個の欠損で済み、暴走掃射よりはるかに安全）。ヒットしたら
-	 * 診断用にper-core配列（_kernel_lcount_guard_cnt/val/pc、core_kernel_impl.c）
-	 * へ記録する。
-	 *
-	 * レジスタ制約：この時点でスクラッチ可能なのはa2/a3のみ（a4以降はこの
-	 * 関数の後段で復元順序に使われるため未定義／破壊禁止）。a1(FB)は最後まで
-	 * ポインタとして必要なため触れない。復元順序自体は変更しない。
-	 */
 	l32i    a2, a1, F_lcount
-#ifndef TOPPERS_OMIT_LCOUNT_GUARD
-	movi    a3, LCOUNT_GUARD_THRESHOLD
-	bltu    a2, a3, .Llcount_guard_wsr   /* 閾値未満＝正常範囲。a2はそのまま */
-	/* --- 異常値検出：診断記録して0へ置換 --- */
-	my_prcidx a3
-	movi    a2, _kernel_lcount_guard_cnt
-	addx4   a2, a3, a2
-	l32i    a3, a2, 0
-	addi    a3, a3, 1
-	s32i    a3, a2, 0             /* guard_cnt[prcidx]++ */
-
-	my_prcidx a3
-	movi    a2, _kernel_lcount_guard_val
-	addx4   a2, a3, a2
-	l32i    a3, a1, F_lcount      /* 異常値そのもの（フレームから再読込） */
-	s32i    a3, a2, 0             /* guard_val[prcidx] = 異常値 */
-
-	my_prcidx a3
-	movi    a2, _kernel_lcount_guard_pc
-	addx4   a2, a3, a2
-	l32i    a3, a1, F_pc          /* 復帰先PC（中断PC） */
-	s32i    a3, a2, 0             /* guard_pc[prcidx] = F_pc */
-
-	movi    a2, 0                 /* 復元値を0へ置換（ループバック抑止） */
-.Llcount_guard_wsr:
-#endif /* TOPPERS_OMIT_LCOUNT_GUARD */
 	wsr     a2, LCOUNT
 	isync
 #endif
@@ -1101,47 +1029,7 @@ _kernel_l3int_entry:
 	wsr     a2, LBEG
 	l32i    a2, a1, F_lend
 	wsr     a2, LEND
-	/*
-	 * LCOUNT暴走ガード（.Lret_int_rと同じ閾値・方針）。
-	 *
-	 * [BT-4緊急調査で追記] 当初「診断カウンタ記録は省略」としていたが、
-	 * 実機JTAG診断（BT接続直後クラッシュ調査）で本ガードがBT稼働中に
-	 * 実際に頻発（短時間の起動+advertising+接続試行だけで_kernel_
-	 * lcount_guard_cnt[0]が32まで進行、val=0xFFFFFFFFで確認）している
-	 * ことが判明し、L1側と同じ診断カウンタへ記録しないと「ヒットして
-	 * いるのに見えない」状態でL1/L3どちらの経路で吸収されたかを含め
-	 * 切り分けが不可能だった。L1と同じ per-core 配列
-	 * （_kernel_lcount_guard_cnt/val/pc、core_kernel_impl.c）へ統合して
-	 * 記録する（L1/L3別集計はせず、コアごとの合算とする。個別の発生源
-	 * PCはguard_pc上書きで最後のヒットが残る）。
-	 */
 	l32i    a2, a1, F_lcount
-#ifndef TOPPERS_OMIT_LCOUNT_GUARD
-	movi    a3, LCOUNT_GUARD_THRESHOLD
-	bltu    a2, a3, .Ll3lcount_guard_wsr   /* 閾値未満＝正常範囲。a2はそのまま */
-	/* --- 異常値検出：診断記録して0へ置換（.Lret_int_rと同じ手順） --- */
-	my_prcidx a3
-	movi    a2, _kernel_lcount_guard_cnt
-	addx4   a2, a3, a2
-	l32i    a3, a2, 0
-	addi    a3, a3, 1
-	s32i    a3, a2, 0             /* guard_cnt[prcidx]++ */
-
-	my_prcidx a3
-	movi    a2, _kernel_lcount_guard_val
-	addx4   a2, a3, a2
-	l32i    a3, a1, F_lcount      /* 異常値そのもの（フレームから再読込） */
-	s32i    a3, a2, 0             /* guard_val[prcidx] = 異常値 */
-
-	my_prcidx a3
-	movi    a2, _kernel_lcount_guard_pc
-	addx4   a2, a3, a2
-	l32i    a3, a1, F_pc          /* 復帰先PC（中断PC） */
-	s32i    a3, a2, 0             /* guard_pc[prcidx] = F_pc */
-
-	movi    a2, 0                 /* 復元値を0へ置換（ループバック抑止） */
-.Ll3lcount_guard_wsr:
-#endif /* TOPPERS_OMIT_LCOUNT_GUARD */
 	wsr     a2, LCOUNT
 	isync
 #endif

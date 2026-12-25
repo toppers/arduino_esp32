@@ -431,21 +431,6 @@ diag_boot_check_and_dump(intptr_t exinf)
 		syslog(LOG_NOTICE, "diag: no valid previous boot data (cold boot or first run)");
 	}
 
-	/*
-	 *  LCOUNT暴走ガード（実験W、core_support.S .Lret_do_restore、追記53/54）の
-	 *  診断カウンタ表示。ガード変数は通常の.bss（起動毎に0クリア）のため、
-	 *  ここで非ゼロが見えるのは「本関数呼び出し（起動シーケンス中のATT_INI）
-	 *  より前にガードが発動した」場合のみだが、要求仕様通りブート時ダンプにも
-	 *  表示しておく（ゼロ時は静か）。実行中の発動はwifi_sta.cの周期出力で確認する。
-	 */
-	if (_kernel_lcount_guard_cnt[0] != 0U) {
-		syslog(LOG_WARNING,
-			   "diag: ★LCOUNTガード発動 cnt=%u last_val=0x%08x last_pc=0x%08x（実験W追記54）",
-			   (uint_t) _kernel_lcount_guard_cnt[0],
-			   (uint_t) _kernel_lcount_guard_val[0],
-			   (uint_t) _kernel_lcount_guard_pc[0]);
-	}
-
 	diag_region_init(valid ? (diag_region.boot_count + 1U) : 1U);
 	diag_event(DIAG_EV_BOOT, (uint32_t) diag_region.boot_count, 0U);
 }
