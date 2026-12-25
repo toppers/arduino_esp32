@@ -496,7 +496,12 @@ CoreS3 実機（書き込みは `arduino-cli upload`、利用者と同じ経路�
 - **次のリリースは `--reuse-driver-from` を使えない。** `fmp3_link.py` が動いたので
   `make_package_index.py` が拒否する（fail-closed）。凍結ドライバを作り直すこと。
 
-## 2026-12-25: 0.8.0-preview1 の準備（stock-runtime を配布物へ）
+## 2026-12-26: v0.8.0-preview1 をプレビュー版として公開（stock-runtime を配布物へ）
+
+`v0.8.0-preview1` タグ（`9bf573c`、`preview/0.8.0` ブランチ）、
+<https://github.com/toppers/arduino_esp32/releases/tag/v0.8.0-preview1>。
+`toppers-esp32-0.8.0-preview1.zip` は sha256
+`87cb0eb1f8ff838a9191bdba3f9a10fd513c27097a0d8fe905d10389233dfddd`。
 
 試作の `stock-runtime`（[`stock-runtime.md`](stock-runtime.md)）を `esp32s3` の配布
 ステージに加え、CoreS3 のメニューに experimental の名前のまま出す。プレビュー版として
@@ -509,3 +514,23 @@ pre-release で出すので、`latest` は 0.7.0 のまま動かない（`BUILDI
   から外したため（ROM の `strlen()` が短い長さを返す）。ESP32-S3 は `minimal`・
   `m5-unified`・`wifi-connect` を CoreS3 の実機で確かめた。**ESP32（LX6）は
   ビルドまでで、実機では確かめていない。**
+
+### 確認
+
+- CI `verify-package`（run 51797687780）は 3 ホストとも **128/128**。macOS は
+  ランナーが割り当てられずに 2 回取り消され（`The job was not acquired by Runner`）、
+  失敗したジョブだけを `gh run rerun --failed` でやり直した 3 回目で通った。
+  `platform` は同じアーティファクトなので、ほかの 2 ホストの結果はそのまま有効。
+- `Compare images across hosts` は、`StockRuntimeBasic` だけが 3 ホストで異なり、残り
+  127 本は同一。stock-runtime は標準の core とライブラリを利用者の PC でコンパイルする
+  ので、`__FILE__` のパスが像に入る（標準ボードと同じ）。ステージには入っていない。
+- CI のステージは、実機で確かめてきた手元のステージと `banner.o`（日時）だけが違う。
+  `esp32/bt-classic` はさらに 2 個が `__FILE__` のパスの書き方だけ違う。
+- この版を Boards Manager の経路で入れ、`StockRuntimeBasic` を CoreS3 に書いて 30 秒
+  動かした。例外・リセットなし。
+- 公開後、5 本のアセットが手元のものとバイト一致し、`latest` の index が 0.7.0 の
+  ときのまま変わっていないことを確かめた。
+- **ESET の入った PC では、`http://127.0.0.1` からの取得が途中で切れる**（実行ファイルを
+  含む ZIP。公開済みの 0.6.1 のドライバでも同じ）。手元で導入を試すときは、ZIP を
+  arduino-cli の `directories.downloads` の `packages/` に置くと、取得を省いて checksum
+  の照合から進む。GitHub からの取得では起きない。

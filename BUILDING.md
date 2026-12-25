@@ -50,7 +50,7 @@ python scripts/build_prebuilt_stages.py --cmake <path/to/cmake> --ninja <path/to
 もう 1 つの試作 `stock-runtime`（M5Stack core と ESP-IDF の標準ライブラリを
 そのままリンクし、FreeRTOS だけを FMP3 の上の互換層に置き換えたもの）は
 ESP32-S3 専用で、`--chip esp32s3 --profiles stock-runtime` で作ります。
-これも既定には入っていません。リンカスクリプトを configure 時に SDK の
+これも既定には入っていません（配布物には入ります。次節）。リンカスクリプトを configure 時に SDK の
 `sections.ld` から生成するので（`scripts/gen_stockrt_ld.py`）、このステージだけ
 Python が要ります（`build_prebuilt_stages.py` が自分の実行に使っている
 インタプリタを渡します）。リンクには manifest schema 3 を読める
