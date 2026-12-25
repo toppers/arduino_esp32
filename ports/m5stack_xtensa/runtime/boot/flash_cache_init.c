@@ -230,8 +230,16 @@ typedef void (*rom_idrominfo_t)(uint32_t, uint32_t, uint32_t, uint32_t, int, int
  * 32KB cache, whose second bank is SRAM0 0x40374000-0x40378000. That is what
  * every profile but stock-runtime runs with, and their IRAM starts at
  * 0x40378000 accordingly. stock-runtime puts code in that bank
- * (scripts/gen_stockrt_ld.py), so its stage defines TOPPERS_XIP_ICACHE_STOCK
- * and gets the stock 16KB cache. */
+ * (scripts/gen_stockrt_ld.py), so its stage defines TOPPERS_XIP_CACHE_STOCK
+ * and gets the stock 16KB cache.
+ *
+ * The same define sets the data cache as cpu_start.c does. The ROM leaves it
+ * at 32KB with 16-byte lines; the stock setting is 32-byte lines. With the
+ * short lines a copy to PSRAM is a quarter slower, and the camera driver
+ * cannot keep up with VGA. */
+#define ROM_Cache_Suspend_DCache    ((uint32_t (*)(void)) 0x400018b4U)
+#define ROM_Cache_Resume_DCache     ((rom_u32arg_t) 0x400018c0U)
+#define ROM_config_dcache_mode      ((rom_cachemode_t) 0x40001a28U)
 
 /* IROM gets MMU entries 0..TOPPERS_XIP_IROM_ENTRIES-1 and DROM starts at the
  * entry right after them. 16 (1MB of code, DROM at 0x3C100000) for every
@@ -425,8 +433,14 @@ flash_xip_map(void)
 	 */
 	xputc('[');
 	/* ICacheのモードを設定してから有効化する（これが命令フェッチの鍵） */
-#ifdef TOPPERS_XIP_ICACHE_STOCK
+#ifdef TOPPERS_XIP_CACHE_STOCK
 	ROM_config_icache_mode(0x4000U, 8U, 32U);
+	{
+		uint32_t	autoload = ROM_Cache_Suspend_DCache();
+
+		ROM_config_dcache_mode(0x8000U, 8U, 32U);
+		ROM_Cache_Resume_DCache(autoload);
+	}
 #else
 	ROM_config_icache_mode(ICACHE_SIZE_16KB, ICACHE_8WAYS, ICACHE_LINE_32B);
 #endif

@@ -37,6 +37,7 @@
 #include "esp_timer.h"
 #include "esp_private/periph_ctrl.h"
 #include "soc/periph_defs.h"
+#include "soc/interrupts.h"
 #include "soc/soc.h"
 #include "soc/syscon_reg.h"
 #include "soc/system_reg.h"
@@ -117,6 +118,40 @@ stockrt_modem_clk_init(void)
 	SET_PERI_REG_MASK(SYSTEM_BT_LPCK_DIV_FRAC_REG, SYSTEM_LPCLK_SEL_RTC_SLOW);
 
 	periph_module_enable(PERIPH_RNG_MODULE);
+}
+
+/*
+ *  HWCDC (Serial) frees and replaces the ring buffer its ISR is using, with
+ *  no lock. On the stock board the ISR is on the core of the caller and
+ *  cannot run in between; here it is on core 0 and the caller usually on
+ *  core 1, and setTxBufferSize() after begin() ended in an assert in the ISR.
+ *  The link replaces the two calls by these (--wrap, CMakeLists.txt). The
+ *  calls inside HWCDC.cpp are not replaced and need not be: begin() has no
+ *  buffer to free, end() has freed the interrupt.
+ */
+extern size_t __real__ZN5HWCDC15setTxBufferSizeEj(void *cdc, size_t size);
+extern size_t __real__ZN5HWCDC15setRxBufferSizeEj(void *cdc, size_t size);
+
+size_t
+__wrap__ZN5HWCDC15setTxBufferSizeEj(void *cdc, size_t size)
+{
+	size_t	result;
+
+	stockrt_intr_hold_source(ETS_USB_SERIAL_JTAG_INTR_SOURCE, 1);
+	result = __real__ZN5HWCDC15setTxBufferSizeEj(cdc, size);
+	stockrt_intr_hold_source(ETS_USB_SERIAL_JTAG_INTR_SOURCE, 0);
+	return(result);
+}
+
+size_t
+__wrap__ZN5HWCDC15setRxBufferSizeEj(void *cdc, size_t size)
+{
+	size_t	result;
+
+	stockrt_intr_hold_source(ETS_USB_SERIAL_JTAG_INTR_SOURCE, 1);
+	result = __real__ZN5HWCDC15setRxBufferSizeEj(cdc, size);
+	stockrt_intr_hold_source(ETS_USB_SERIAL_JTAG_INTR_SOURCE, 0);
+	return(result);
 }
 
 static void

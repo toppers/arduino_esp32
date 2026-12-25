@@ -121,6 +121,18 @@
  */
 #define LCOUNT_GUARD_THRESHOLD  0xF0000000
 
+/*
+ *  TOPPERS_OMIT_LCOUNT_GUARD：ガードを組み込まず、退避したLCOUNTをそのまま
+ *  復元する（ESP-IDFと同じ動作）。
+ *
+ *  ★上の「正当なloop命令では到達しない」は誤りである。loop命令は回数レジスタが
+ *  0だとLCOUNT=0xFFFFFFFFになり、ROMのstrlen()はこれを「終端が見つかるまで
+ *  回る」ループとして使う（S3実測：19文字のstrlen()の割込み時の退避値は
+ *  0xFFFFFFFA）。その最中に割り込まれるとガードがLCOUNTを0にし、strlen()は
+ *  途中の長さを返す（S3実測で約2万回に1回。FatFsのファイル名の照合が外れ、
+ *  存在するファイルがENOENTになった）。
+ */
+
 	.text
 
 /*
@@ -326,6 +338,28 @@ dispatcher_idle:
 	s32i    a4, a3, 0
 1:
 #endif /* TOPPERS_S3_BT_L3LAT_DIAG */
+#ifdef TOPPERS_IDLE_WAITI
+	/*
+	 *  TOPPERS_IDLE_WAITI：readyになるまでwaitiでコアを止めて待つ。
+	 *
+	 *  p_schedtskは割込みを禁止したまま調べる。waiti 0は「INTLEVELを0にして
+	 *  割込みを待つ」を不可分に行うので、調べた後に来た割込みは保留されて
+	 *  おり、waitiはすぐに抜ける（取りこぼさない）。他コアがこのコアの
+	 *  タスクをreadyにしたときはプロセッサ間割込みで抜ける。
+	 *
+	 *  HRTはCCOUNTなので、waiti中もCPUクロックが止まらないことが前提
+	 *  （S3ではSYSTEM_CPU_PER_CONFのCPU_WAIT_MODE_FORCE_ON=1。リセット値）。
+	 */
+idle_loop:
+	rsil    a2, 15                 /* CPUロック（INTLEVEL=15） */
+	load_my_pcb a3, a4
+	l32i    a4, a3, PCB_p_schedtsk
+	bnez    a4, 1f
+	waiti   0                      /* 割込み許可（CPUロック解除）と待機 */
+	j       idle_loop
+1:
+	j       dispatcher_1
+#else /* TOPPERS_IDLE_WAITI */
 	rsil    a2, 0                  /* 割込み許可（CPUロック解除） */
 idle_loop:
 	load_my_pcb a3, a4
@@ -333,6 +367,7 @@ idle_loop:
 	beqz    a4, idle_loop          /* readyになるまで待つ */
 	rsil    a2, 15                 /* CPUロック（INTLEVEL=15） */
 	j       dispatcher_1
+#endif /* TOPPERS_IDLE_WAITI */
 
 /*
  *  ディスパッチャの動作開始  void start_dispatch(void)
@@ -819,6 +854,7 @@ _kernel_l1int_entry:
 	 * ポインタとして必要なため触れない。復元順序自体は変更しない。
 	 */
 	l32i    a2, a1, F_lcount
+#ifndef TOPPERS_OMIT_LCOUNT_GUARD
 	movi    a3, LCOUNT_GUARD_THRESHOLD
 	bltu    a2, a3, .Llcount_guard_wsr   /* 閾値未満＝正常範囲。a2はそのまま */
 	/* --- 異常値検出：診断記録して0へ置換 --- */
@@ -843,6 +879,7 @@ _kernel_l1int_entry:
 
 	movi    a2, 0                 /* 復元値を0へ置換（ループバック抑止） */
 .Llcount_guard_wsr:
+#endif /* TOPPERS_OMIT_LCOUNT_GUARD */
 	wsr     a2, LCOUNT
 	isync
 #endif
@@ -1079,6 +1116,7 @@ _kernel_l3int_entry:
 	 * PCはguard_pc上書きで最後のヒットが残る）。
 	 */
 	l32i    a2, a1, F_lcount
+#ifndef TOPPERS_OMIT_LCOUNT_GUARD
 	movi    a3, LCOUNT_GUARD_THRESHOLD
 	bltu    a2, a3, .Ll3lcount_guard_wsr   /* 閾値未満＝正常範囲。a2はそのまま */
 	/* --- 異常値検出：診断記録して0へ置換（.Lret_int_rと同じ手順） --- */
@@ -1103,6 +1141,7 @@ _kernel_l3int_entry:
 
 	movi    a2, 0                 /* 復元値を0へ置換（ループバック抑止） */
 .Ll3lcount_guard_wsr:
+#endif /* TOPPERS_OMIT_LCOUNT_GUARD */
 	wsr     a2, LCOUNT
 	isync
 #endif

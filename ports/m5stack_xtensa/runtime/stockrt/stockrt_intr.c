@@ -36,6 +36,11 @@
  *  it fails while the CPU is locked. The lines are therefore enabled once,
  *  by TA_ENAINT in the cfg, and stay enabled.
  *
+ *  Every handler runs on core 0, while the Arduino loop runs on core 1. A
+ *  driver that relies on its ISR and its caller being on the same core, as
+ *  they are on the stock board, is not safe here; stockrt_intr_wait_idle()
+ *  and stockrt_intr_hold_source() are for those cases.
+ *
  *  Line 13 is not among them: it is the FMP3 inter-processor interrupt
  *  (chip_ipi.h, XT_IPI_INTNUM). Line 17 is the USB-Serial-JTAG console line
  *  of the FMP3 serial driver, which the startup disables (stockrt_startup.c).
@@ -111,6 +116,9 @@ static struct intr_handle_data_t	stockrt_handle[STOCKRT_NHANDLE];
  *  so a slot is written last on allocation and first on release. */
 static struct intr_handle_data_t	*volatile stockrt_slot[STOCKRT_NALLOC][STOCKRT_NSHARE];
 
+/*  A source kept away from its handlers (stockrt_intr_hold_source), or -1. */
+static volatile int	stockrt_held_source = -1;
+
 volatile uint32_t	stockrt_intr_n_alloc;
 volatile uint32_t	stockrt_intr_n_fail;
 volatile uint32_t	stockrt_intr_n_shared;		/* allocations that joined a line */
@@ -175,7 +183,7 @@ stockrt_intr_route(const struct intr_handle_data_t *h)
 	uint32_t	to = INTR_MAP_DISABLED;
 	uint32_t	i;
 
-	for (i = 0U; i < STOCKRT_NSHARE; i++) {
+	for (i = 0U; (i < STOCKRT_NSHARE) && (h->source != stockrt_held_source); i++) {
 		other = stockrt_slot[h->index][i];
 		if ((other != NULL) && (other->source == h->source) && other->enabled) {
 			to = stockrt_alloc_lines[h->index].line;
@@ -219,7 +227,7 @@ stockrt_intr_isr(EXINF exinf)
 	}
 	for (i = 0U; i < STOCKRT_NSHARE; i++) {
 		h = stockrt_slot[index][i];
-		if ((h == NULL) || !h->enabled
+		if ((h == NULL) || !h->enabled || (h->source == stockrt_held_source)
 				|| ((*INTR_STATUS_REG(h->source) & (1U << ((uint32_t) h->source % 32U))) == 0U)
 				|| ((h->status_reg != NULL)
 					&& ((*h->status_reg & h->status_mask) == 0U))) {
@@ -391,6 +399,53 @@ stockrt_intr_set_enabled(struct intr_handle_data_t *h, bool enabled)
 	return(ESP_OK);
 }
 
+static void
+stockrt_intr_nop(void *arg)
+{
+	(void) arg;
+}
+
+/*
+ *  Wait until no handler is running that was entered before this call. The
+ *  ipc task of core 0 only runs once core 0 is out of its interrupts; on
+ *  core 0 itself a task is proof enough. Not possible in an ISR or with the
+ *  CPU locked or dispatching disabled, where it returns at once.
+ */
+static void
+stockrt_intr_wait_idle(void)
+{
+	if ((fg_core() != 0) && !sns_dpn()) {
+		(void) esp_ipc_call_blocking(0U, stockrt_intr_nop, NULL);
+	}
+}
+
+/*
+ *  Keep a source from its handlers while something they use is replaced.
+ *  One source at a time; the only user is stockrt_startup.c (HWCDC).
+ */
+void
+stockrt_intr_hold_source(int source, int hold)
+{
+	const struct intr_handle_data_t	*h;
+	uint32_t	i;
+	int			locked;
+
+	locked = fg_lock();
+	stockrt_held_source = hold ? source : -1;
+	for (i = 0U; i < STOCKRT_NHANDLE; i++) {
+		h = &stockrt_handle[i];
+		if (h->in_use && (h->source == source)) {
+			stockrt_intr_route(h);
+		}
+	}
+	if (locked) {
+		fg_unlock();
+	}
+	if (hold) {
+		stockrt_intr_wait_idle();
+	}
+}
+
 int
 esp_intr_free(struct intr_handle_data_t *h)
 {
@@ -407,10 +462,12 @@ esp_intr_free(struct intr_handle_data_t *h)
 		}
 	}
 	Asm("memw" ::: "memory");
-	h->in_use = false;
 	if (locked) {
 		fg_unlock();
 	}
+	/*  The caller frees what the handler uses next, and h may be reused. */
+	stockrt_intr_wait_idle();
+	h->in_use = false;
 	return(ESP_OK);
 }
 

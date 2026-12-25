@@ -225,6 +225,22 @@ fg_yield(void)
 	}
 }
 
+/*  The task this core was running when the interrupt came; 0 if idle. */
+int
+fg_running_id(void)
+{
+	ID	tskid;
+
+	return((get_tid(&tskid) == E_OK) ? (int) tskid : 0);
+}
+
+/*  Move the head of this core's ready queue of one priority to its tail. */
+void
+fg_rotate(int fmp_pri)
+{
+	(void) rot_rdq((PRI) fmp_pri);
+}
+
 int
 fg_task_create(void (*entry)(intptr_t), intptr_t exinf, int fmp_pri,
 			   void *stack, size_t stack_size, int core)
@@ -253,11 +269,34 @@ fg_task_create(void (*entry)(intptr_t), intptr_t exinf, int fmp_pri,
 	return((int) tskid);
 }
 
+/*
+ *  Terminate and delete another task. ter_tsk refuses a task of the other
+ *  processor (E_OBJ), so it runs there, in that core's ipc task: priority 1,
+ *  hence the target is never the running task. A task that has already
+ *  exited also gives E_OBJ; del_tsk tells the two apart, as it only takes a
+ *  dormant task. On an error the task may still be running: the caller must
+ *  not free its stack.
+ */
+static int	fg_ipc_call(uint32_t cpu, void (*func)(void *), void *arg, int wait_done);
+
+static void
+fg_terminate_here(void *arg)
+{
+	(void) ter_tsk((ID)(intptr_t) arg);
+}
+
 int
 fg_task_terminate(int tskid)
 {
-	(void) ter_tsk((ID) tskid);
-	return((int) del_tsk((ID) tskid));
+	ER	ercd;
+
+	(void) fg_ipc_call((uint32_t) fg_task_core(tskid), fg_terminate_here,
+					   (void *)(intptr_t) tskid, 1);
+	ercd = del_tsk((ID) tskid);
+	if (ercd != E_OK) {
+		syslog_2(LOG_ERROR, "frt: could not delete task %d (%d)", tskid, (int) ercd);
+	}
+	return((int) ercd);
 }
 
 int
@@ -291,6 +330,42 @@ fg_task_core(int tskid)
 		return(0);
 	}
 	return((int) rtsk.prcid - 1);
+}
+
+int
+fg_task_state(int tskid)
+{
+	T_RTSK	rtsk;
+
+	if (ref_tsk((ID) tskid, &rtsk) != E_OK) {
+		return(FG_TS_GONE);
+	}
+	switch (rtsk.tskstat) {
+	case TTS_RUN:
+		return(FG_TS_RUNNING);
+	case TTS_RDY:
+		return(FG_TS_READY);
+	case TTS_SUS:
+	case TTS_WAS:
+		return(FG_TS_SUSPENDED);
+	case TTS_DMT:
+		return(FG_TS_GONE);
+	default:
+		return(FG_TS_BLOCKED);
+	}
+}
+
+/*  Both work on a task of either core, unlike ter_tsk. */
+int
+fg_task_suspend(int tskid)
+{
+	return(sus_tsk((ID)((tskid == 0) ? TSK_SELF : tskid)) == E_OK);
+}
+
+int
+fg_task_resume(int tskid)
+{
+	return(rsm_tsk((ID) tskid) == E_OK);
 }
 
 /*
@@ -478,9 +553,6 @@ fg_ipc_call(uint32_t cpu, fg_ipc_func_t func, void *arg, int wait_done)
 		func(arg);
 		return(0);
 	}
-	if (!fg_ipc_start((int) cpu)) {
-		return(0x103);		/* ESP_ERR_INVALID_STATE */
-	}
 	q = &fg_ipc[cpu];
 	for (;;) {
 		claimed = 0;
@@ -495,6 +567,11 @@ fg_ipc_call(uint32_t cpu, fg_ipc_func_t func, void *arg, int wait_done)
 			break;
 		}
 		(void) dly_tsk(100U);
+	}
+	/*  Only the claimer may start the task: two callers would both create it. */
+	if (!fg_ipc_start((int) cpu)) {
+		q->busy = 0U;
+		return(0x103);		/* ESP_ERR_INVALID_STATE */
 	}
 	q->started = 0U;
 	q->done = 0U;

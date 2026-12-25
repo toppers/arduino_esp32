@@ -152,7 +152,8 @@ frt_run_tls_callbacks(frt_tcb *t)
 static void
 frt_free_tcb(frt_tcb *t)
 {
-	if ((t->tskid > 0) && (t->tskid < FRT_NTSK)) {
+	/*  The ID is free by now and may already belong to a new task. */
+	if ((t->tskid > 0) && (t->tskid < FRT_NTSK) && (frt_by_id[t->tskid] == t)) {
 		frt_by_id[t->tskid] = NULL;
 	}
 	t->magic = 0U;
@@ -162,31 +163,33 @@ frt_free_tcb(frt_tcb *t)
 	}
 }
 
-/*  Delete the tasks that deleted themselves and have since left the CPU. */
+/*
+ *  Delete the tasks that deleted themselves and have since left the CPU.
+ *  The kernel refuses ref_tsk and del_tsk while the lock is held (E_CTX), so
+ *  take the whole list, and put back the ones that are still running.
+ */
 static void
 frt_reap(void)
 {
-	frt_tcb	*t, **pp;
+	frt_tcb	*t, *next;
 
 	if (!fg_lock()) {
 		return;
 	}
-	pp = &frt_zombies;
-	while ((t = *pp) != NULL) {
+	t = frt_zombies;
+	frt_zombies = NULL;
+	fg_unlock();
+	for (; t != NULL; t = next) {
+		next = t->next_zombie;
 		if (fg_task_reap(t->tskid)) {
-			*pp = t->next_zombie;
-			fg_unlock();
 			frt_free_tcb(t);
-			if (!fg_lock()) {
-				return;
-			}
-			pp = &frt_zombies;
 		}
-		else {
-			pp = &t->next_zombie;
+		else if (fg_lock()) {
+			t->next_zombie = frt_zombies;
+			frt_zombies = t;
+			fg_unlock();
 		}
 	}
-	fg_unlock();
 }
 
 
@@ -255,8 +258,7 @@ frt_create(TaskFunction_t pxTaskCode, const char * const pcName,
 	t->arg = pvParameters;
 	/*  No affinity: core 0. FreeRTOS would run such a task on whichever core
 	 *  is free; an FMP3 task stays where it is started, and core 1 has the
-	 *  Arduino loop and what sketches pin next to it. Without time slicing
-	 *  a task put there waits for all of them. */
+	 *  Arduino loop and what sketches pin next to it. */
 	core = (xCoreID == 1) ? 1 : 0;
 	t->magic = TCB_MAGIC;
 	/*  Register before activation: the task may run and look itself up
@@ -367,10 +369,59 @@ vTaskDelete(TaskHandle_t xTaskToDelete)
 		fg_task_exit();
 	}
 	if (t->stack != NULL) {
-		(void) fg_task_terminate(t->tskid);
-		frt_free_tcb(t);
+		if (fg_task_terminate(t->tskid) == 0) {
+			frt_free_tcb(t);
+		}
 	}
 	frt_reap();
+}
+
+/*
+ *  A task suspended while it waits keeps its place in the wait here (FMP3's
+ *  WAITING-SUSPENDED); FreeRTOS would take it off the queue's list. It runs
+ *  again only after both the wait and the suspension have ended.
+ */
+void
+vTaskSuspend(TaskHandle_t xTaskToSuspend)
+{
+	frt_tcb	*t = frt_tcb_or_self(xTaskToSuspend);
+
+	if (t != NULL) {
+		(void) fg_task_suspend(t->tskid);
+	}
+}
+
+void
+vTaskResume(TaskHandle_t xTaskToResume)
+{
+	frt_tcb	*t = (frt_tcb *) xTaskToResume;
+
+	if ((t != NULL) && (t->magic == TCB_MAGIC)) {
+		(void) fg_task_resume(t->tskid);
+	}
+}
+
+/*  An endless wait is eBlocked here, where FreeRTOS may say eSuspended. */
+eTaskState
+eTaskGetState(TaskHandle_t xTask)
+{
+	frt_tcb	*t = (frt_tcb *) xTask;
+
+	if ((t == NULL) || (t->magic != TCB_MAGIC)) {
+		return(eDeleted);
+	}
+	switch (fg_task_state(t->tskid)) {
+	case FG_TS_RUNNING:
+		return(eRunning);
+	case FG_TS_READY:
+		return(eReady);
+	case FG_TS_BLOCKED:
+		return(eBlocked);
+	case FG_TS_SUSPENDED:
+		return(eSuspended);
+	default:
+		return(eDeleted);
+	}
 }
 
 void
@@ -381,6 +432,38 @@ vTaskDelay(const TickType_t xTicksToDelay)
 		return;
 	}
 	fg_delay_us((uint32_t) xTicksToDelay * TICK_US);
+}
+
+/*
+ *  Time slicing (configUSE_TIME_SLICING), which FMP3 does not have: a cyclic
+ *  handler on each core (stockrt_app.cfg), one FreeRTOS tick apart, sends
+ *  the running task behind the ready tasks of its own priority. While the
+ *  scheduler is suspended (dis_dsp) FMP3 puts the switch off by itself.
+ *
+ *  FreeRTOS priorities 14 and up share FMP3 priority 2. FreeRTOS would not
+ *  slice between two different ones (esp_timer, Wi-Fi, lwIP), so those run
+ *  until they wait, as before.
+ *
+ *  A task without a TCB here has not called this layer yet: the Arduino
+ *  task, priority 1. Do not register it from an interrupt, it may be doing
+ *  that itself.
+ */
+void
+stockrt_time_slice(intptr_t exinf)
+{
+	int		tskid = fg_running_id();
+	frt_tcb	*t;
+	int		pri;
+
+	(void) exinf;
+	if ((tskid <= 0) || (tskid >= FRT_NTSK)) {
+		return;
+	}
+	t = frt_by_id[tskid];
+	pri = frt_fmp_pri((t != NULL) ? t->prio : 1U);
+	if (pri > 2) {
+		fg_rotate(pri);
+	}
 }
 
 TickType_t
@@ -529,9 +612,11 @@ vTaskSuspendAll(void)
 	if (fg_in_isr()) {
 		return;
 	}
-	if (frt_suspend_nest[fg_core()]++ == 0U) {
-		fg_dis_dsp();
-	}
+	/*  First stop the dispatching, then count: a task switch in between
+	 *  would leave the other task counting on a suspension that is not
+	 *  there yet. dis_dsp may be repeated. */
+	fg_dis_dsp();
+	frt_suspend_nest[fg_core()]++;
 }
 
 BaseType_t
@@ -990,6 +1075,18 @@ fq_add_waiter(int16_t *list, uint8_t *n, int self)
 	return(1);
 }
 
+/*
+ *  All FQ_WAITERS places are taken (time slicing makes several tasks wait
+ *  for one mutex more often): look again every tick instead of failing a
+ *  call that was told to wait. 0 once the deadline passed.
+ */
+static int
+fq_wait_unlisted(uint64_t deadline)
+{
+	fg_delay_us(TICK_US);
+	return(fg_now_us() < deadline);
+}
+
 static void
 fq_remove_waiter(int16_t *list, uint8_t *n, int self)
 {
@@ -1304,9 +1401,16 @@ xQueueGenericSend(QueueHandle_t xQueue, const void * const pvItemToQueue,
 			fg_unlock();
 			return(pdTRUE);
 		}
-		if ((xTicksToWait == 0U) || !fq_add_waiter(q->tx_wait, &q->n_tx, self)) {
+		if (xTicksToWait == 0U) {
 			fg_unlock();
 			return(errQUEUE_FULL);
+		}
+		if (!fq_add_waiter(q->tx_wait, &q->n_tx, self)) {
+			fg_unlock();
+			if (!fq_wait_unlisted(deadline)) {
+				return(errQUEUE_FULL);
+			}
+			continue;
 		}
 		fg_unlock();
 		if (!fg_sleep_until(deadline)) {
@@ -1347,9 +1451,16 @@ fq_receive(QueueHandle_t xQueue, void *buffer, TickType_t xTicksToWait, int peek
 			fg_unlock();
 			return(pdTRUE);
 		}
-		if ((xTicksToWait == 0U) || !fq_add_waiter(q->rx_wait, &q->n_rx, self)) {
+		if (xTicksToWait == 0U) {
 			fg_unlock();
 			return(errQUEUE_EMPTY);
+		}
+		if (!fq_add_waiter(q->rx_wait, &q->n_rx, self)) {
+			fg_unlock();
+			if (!fq_wait_unlisted(deadline)) {
+				return(errQUEUE_EMPTY);
+			}
+			continue;
 		}
 		fg_unlock();
 		if (!fg_sleep_until(deadline)) {

@@ -108,6 +108,7 @@ hardware_init_hook(void)
 #define S3_SYSTEM_SYSCLK_CONF_REG   0x600C0060U  /* DR_REG_SYSTEM_BASE+0x60 */
 #define S3_RTC_CNTL_DATE_REG        0x600081FCU  /* DR_REG_RTCCNTL_BASE+0x1FC */
 #define S3_SYSTEM_PLL_FREQ_SEL_M    (1U << 2)    /* SYSTEM_PLL_FREQ_SEL_S=2, 1=480M */
+#define S3_SYSTEM_CPU_WAIT_MODE_FORCE_ON (1U << 3) /* 1=waiti中もCPUクロックを止めない */
 #define S3_SYSTEM_CPUPERIOD_SEL_M   0x3U         /* _S=0, _V=0x3 */
 #define S3_SYSTEM_PRE_DIV_CNT_M     0x3FFU       /* _S=0, _V=0x3FF */
 #define S3_SYSTEM_SOC_CLK_SEL_S     10           /* _V=0x3, 1=PLL */
@@ -124,6 +125,8 @@ hardware_init_hook(void)
 /* ROMシンボル（esp/ld/esp32s3.rom.ld で解決） */
 extern void rom_i2c_writeReg_Mask(uint8_t block, uint8_t host_id, uint8_t reg_add,
                                   uint8_t msb, uint8_t lsb, uint8_t data);
+extern uint8_t rom_i2c_readReg_Mask(uint8_t block, uint8_t host_id, uint8_t reg_add,
+                                    uint8_t msb, uint8_t lsb);
 extern void ets_update_cpu_frequency(uint32_t mhz);
 extern void ets_delay_us(uint32_t us);
 
@@ -146,11 +149,21 @@ esp32s3_cpu_clock_boost_pll(void)
 	 *     変数には伝わらない）。よって較正前の既定値28を使う。これは
 	 *     ESP-IDF が efuse に PVT 情報を持たないチップで採る値と同じであり、
 	 *     安全側（＝高め）の電圧である。
+	 *   ★bootloaderが較正済みの値を既にレジスタへ書いている場合、それが28より
+	 *     高いことがある（M5CoreS3 の1台で RTC側31・デジタル側27、標準ボードの
+	 *     240MHz動作でも同じ値）。下げると較正の結果を捨てることになるので、
+	 *     「28未満なら28へ上げる」だけにし、現在値の方が高ければ触らない。
 	 */
-	rom_i2c_writeReg_Mask(S3_I2C_DIG_REG, S3_I2C_DIG_REG_HOSTID,
-	                      S3_I2C_DIG_REG_EXT_RTC_DREG, 4, 0, 28);
-	rom_i2c_writeReg_Mask(S3_I2C_DIG_REG, S3_I2C_DIG_REG_HOSTID,
-	                      S3_I2C_DIG_REG_EXT_DIG_DREG, 4, 0, 28);
+	if (rom_i2c_readReg_Mask(S3_I2C_DIG_REG, S3_I2C_DIG_REG_HOSTID,
+	                         S3_I2C_DIG_REG_EXT_RTC_DREG, 4, 0) < 28U) {
+		rom_i2c_writeReg_Mask(S3_I2C_DIG_REG, S3_I2C_DIG_REG_HOSTID,
+		                      S3_I2C_DIG_REG_EXT_RTC_DREG, 4, 0, 28);
+	}
+	if (rom_i2c_readReg_Mask(S3_I2C_DIG_REG, S3_I2C_DIG_REG_HOSTID,
+	                         S3_I2C_DIG_REG_EXT_DIG_DREG, 4, 0) < 28U) {
+		rom_i2c_writeReg_Mask(S3_I2C_DIG_REG, S3_I2C_DIG_REG_HOSTID,
+		                      S3_I2C_DIG_REG_EXT_DIG_DREG, 4, 0, 28);
+	}
 	ets_delay_us(40u);
 #endif /* TOPPERS_S3_CPU_FREQ_MHZ == 240 */
 
@@ -176,6 +189,14 @@ esp32s3_cpu_clock_boost_pll(void)
 	v = sil_rew_mem((const uint32_t *) S3_SYSTEM_CPU_PER_CONF_REG);
 	v = (v | S3_SYSTEM_PLL_FREQ_SEL_M) & ~S3_SYSTEM_CPUPERIOD_SEL_M;
 	v |= (uint32_t)(TOPPERS_S3_CPU_FREQ_MHZ / 80 - 1);
+#ifdef TOPPERS_IDLE_WAITI
+	/*
+	 * HRTはCCOUNTなので、アイドルのwaiti中もCPUクロックを止めない。
+	 * リセット値は1だが、ESP-IDFのアプリは0にするので、前に動いていた
+	 * アプリの値が残っていても1に戻す。
+	 */
+	v |= S3_SYSTEM_CPU_WAIT_MODE_FORCE_ON;
+#endif /* TOPPERS_IDLE_WAITI */
 	sil_wrw_mem((uint32_t *) S3_SYSTEM_CPU_PER_CONF_REG, v);
 
 	/*

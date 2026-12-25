@@ -722,9 +722,30 @@ PY
   `.flash_rodata` の総括規則から外しています。
 - **stock-runtime の IRAM の先頭と命令キャッシュの容量は組で変えてください。**
   IRAM を `0x40374000` から使えるのは、命令キャッシュが 16 KB のときだけです
-  （`flash_cache_init.c` の `TOPPERS_XIP_ICACHE_STOCK`）。32 KB にすると、
+  （`flash_cache_init.c` の `TOPPERS_XIP_CACHE_STOCK`）。32 KB にすると、
   その 16 KB をキャッシュが上書きし、起動直後に不正命令で止まります。
   ROM の `rom_config_instruction_cache_mode` の引数はバイト数です。
+- **stock-runtime で他のタスクを終了するときは `fg_task_terminate()` を使って
+  ください。** FMP3 の `ter_tsk` は別のコアのタスクに `E_OBJ` を返します。
+  戻り値を見ずにスタックを解放すると、動いているタスクのメモリが再利用されます
+  （カメラのドライバの終了で起きました）。
+- **stock-runtime の互換層で、ロックの中からカーネルのサービスを呼ばないで
+  ください。** `fg_lock()` の間は CPU ロック状態なので、`ref_tsk`・`del_tsk`・
+  `wup_tsk` などは `E_CTX` を返すだけで何もしません（終了したタスクの回収が
+  これで働いていませんでした）。また、同じ優先度のタスクどうしも 1 ms ごとに
+  交代するので、「待ちに入らなければ同じ優先度には割り込まれない」ことを
+  前提にしないでください。
+- **stock-runtime から `TOPPERS_OMIT_LCOUNT_GUARD` を外さないでください。**
+  割込み復帰の LCOUNT ガード（`core_support.S`）は、ROM の `strlen()` が使う
+  正当な値を異常とみなし、文字列の途中で打ち切ります。リンクも起動も通り、
+  まれに短い長さが返るだけなので、気づきにくい壊れ方をします。
+- **stock-runtime から `TOPPERS_IDLE_WAITI` を外さないでください。**
+  アイドル中もコアが回り続けると、Wi-Fi の動作中にサーボの UART の受信データが
+  化け、応答切れが増えます。`waiti` の前の `p_schedtsk` の確認は割込みを禁止した
+  まま行ってください（許可してから調べると、その間の割込みを取りこぼして
+  止まります）。また、カーネルの時計は CCOUNT なので、
+  `CPU_WAIT_MODE_FORCE_ON` を 0 にすると時刻が遅れます
+  （`target_kernel_impl.c`）。
 - **stock-runtime の割込みアロケータに線 13 を渡さないでください。** 線 13 は
   FMP3 のプロセッサ間割込み（`XT_IPI_INTNUM`）で、cfg の ISR とは別に
   処理されます。アロケータに渡すと、周辺の割込みとプロセッサ間割込みが

@@ -171,6 +171,21 @@ endforeach()
 set(FMP3_COMPILE_DEFS
     TOPPERS_BOOT_SEAM
     ${A1_CHIP_DEFS})
+#  stock-runtime の CPU クロックは標準ボード（CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240）
+#  と同じにする。カーネルの時間定数もこの値から決まる（target_timer.h）ので、
+#  FMP3 のヘッダで建てる全部（FMP3 本体と seam_common）に同じ値を渡すこと。
+set(STOCKRT_KERNEL_DEFS "")
+if(FMP3_RUNTIME_PROFILE STREQUAL "stock-runtime")
+    set(STOCKRT_KERNEL_DEFS
+        TOPPERS_S3_CPU_FREQ_MHZ=240
+        #  割込み復帰の LCOUNT ガードは ROM の strlen() を途中で打ち切る
+        #  （core_support.S）。
+        TOPPERS_OMIT_LCOUNT_GUARD
+        #  アイドル中は waiti でコアを止める。回り続けると、240 MHz では
+        #  サーボの UART の受信が化ける（docs/stock-runtime.md）。
+        TOPPERS_IDLE_WAITI)
+    list(APPEND FMP3_COMPILE_DEFS ${STOCKRT_KERNEL_DEFS})
+endif()
 set(FMP3_INCLUDE_DIRS "${FMP3_APPLICATION_DIR}")
 if(FMP3_RUNTIME_PROFILE MATCHES "^(m5-unified|wifi-connect|all-in-one|bt-classic|stock-runtime)$")
     foreach(required
@@ -358,6 +373,7 @@ target_compile_definitions(seam_common INTERFACE
     OMIT_DATA_INIT
     TNUM_PRCID=${FMP3_PRC_NUM}
     ${A1_CHIP_DEFS}
+    ${STOCKRT_KERNEL_DEFS}
     #  結合 profile では m5 のミニシムの重複定義を落とし、
     #  wifi/shim に一本化する（各 TU の #ifndef M5_USE_ESP_SHIM）。
     #  seam_objects / seam_cxx / m5_runtime_objects / net_objects はいずれも
@@ -1456,13 +1472,15 @@ set(PREBUILT_FLASHCACHE_DEFS "")
 set(PREBUILT_SDK_MEMORY_ROOT "")
 if(FMP3_RUNTIME_PROFILE STREQUAL "stock-runtime")
     set(PREBUILT_LINK_MODE "stock-runtime")
-    set(PREBUILT_LINK_BASE_FLAGS "-nostartfiles@@-mlongcalls")
+    #  --wrap は stockrt_startup.c の HWCDC の項（Serial のバッファ差し替え中に
+    #  コア 0 の割込みを止める）。
+    set(PREBUILT_LINK_BASE_FLAGS "-nostartfiles@@-mlongcalls@@-Wl,--wrap=_ZN5HWCDC15setTxBufferSizeEj@@-Wl,--wrap=_ZN5HWCDC15setRxBufferSizeEj")
     #  These must never be linked: the runtime replaces them, and with
     #  --allow-multiple-definition a pulled-in original would silently win or
     #  lose by link order instead of failing.
     set(PREBUILT_FORBIDDEN_MEMBERS
         "libfreertos.a(*)@@libesp_hw_support.a(intr_alloc.c.obj)@@libesp_system.a(esp_ipc.c.obj)@@libesp_system.a(crosscore_int.c.obj)")
-    set(PREBUILT_FLASHCACHE_DEFS "-DTOPPERS_XIP_IROM_ENTRIES=48U@@-DTOPPERS_XIP_ICACHE_STOCK")
+    set(PREBUILT_FLASHCACHE_DEFS "-DTOPPERS_XIP_IROM_ENTRIES=48U@@-DTOPPERS_XIP_CACHE_STOCK")
     set(PREBUILT_PERIPHERALS_LD "${STOCKRT_PERIPHERALS_LD}")
     set(PREBUILT_SDK_MEMORY_ROOT "${STOCKRT_SDK_MEMORY_ROOT}")
 endif()
